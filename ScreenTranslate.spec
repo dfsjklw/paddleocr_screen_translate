@@ -32,6 +32,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    manifest='C:\\Software\\screen_translate_onnx\\paddleocr_screen_translate\\screen_translate.manifest',
 )
 coll = COLLECT(
     exe,

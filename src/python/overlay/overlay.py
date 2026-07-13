@@ -27,6 +27,12 @@ from ..config.settings import OverlayConfig
 
 # Win32 常量
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+# 标定模式颜色常量
+_CALIB_OCR_BG = wx.Colour(255, 0, 0, 100)      # 红色半透明 — OCR 检测框
+_CALIB_OCR_TEXT = wx.Colour(255, 255, 255, 220)
+_CALIB_OVERLAY_BG = wx.Colour(0, 255, 0, 100)   # 绿色半透明 — 覆盖层渲染框
+_CALIB_OVERLAY_TEXT = wx.Colour(255, 255, 255, 220)
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
@@ -62,6 +68,32 @@ if _user32:
 
 
 # ── Win32 结构体（模块级别，避免重复定义）──
+
+def _get_dpi_scale_for_window(hwnd=None):
+    """获取当前窗口所在显示器的 DPI 缩放因子
+
+    使用 shcore.GetScaleFactorForMonitor 获取 PER-MONITOR 缩放。
+    wxPython 4.2 的 GetContentScaleFactor 在 DPI-aware 进程里
+    总是返回 1.0,不可用。
+
+    Returns:
+        缩放因子 (1.0 = 100%, 1.25 = 125%, 1.5 = 150%, etc.)
+    """
+    if sys.platform != "win32":
+        return 1.0
+    try:
+        shcore = ctypes.windll.shcore
+        user32 = ctypes.windll.user32
+        if hwnd:
+            monitor = user32.MonitorFromWindow(hwnd, 0x00000002)  # MONITOR_DEFAULTTONEAREST
+        else:
+            monitor = user32.MonitorFromPoint(ctypes.wintypes.POINT(0, 0), 0x00000001)
+        scale = ctypes.c_uint32()
+        shcore.GetScaleFactorForMonitor(monitor, ctypes.byref(scale))
+        return max(1.0, scale.value / 100.0)
+    except Exception:
+        return 1.0
+
 
 class _BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [
@@ -149,21 +181,23 @@ class OverlayWindow(wx.Frame):
         self._min_font_size = getattr(config, 'min_font_size', 8)
         self._stack_shrink = getattr(config, 'stack_shrink', True)
 
+        # 标定模式
+        self._calibration_mode = False
+        self._calib_ocr_items: list[OverlayItem] = []
+        self._calib_overlay_items: list[OverlayItem] = []
+
         # 缓存字体对象
         self._cached_font: Optional[wx.Font] = None
         # 字号→字体映射缓存（用于堆叠缩小）
         self._font_cache: dict[int, wx.Font] = {}
 
-        # 获取工作区尺寸（排除任务栏区域，防止全屏置顶窗口导致任务栏自动隐藏）
-        if wx.Display.GetCount() > 0:
-            work_area = wx.Display(0).GetClientArea()
-            screen_w = work_area.GetWidth()
-            screen_h = work_area.GetHeight()
-            screen_x = work_area.GetX()
-            screen_y = work_area.GetY()
-        else:
-            screen_w, screen_h = 1920, 1080
-            screen_x, screen_y = 0, 0
+        # 获取全屏尺寸（使用与截图一致的物理像素）
+        # 避免使用 wx.Display(0).GetClientArea()（排除了任务栏的工作区），
+        # 确保覆盖层位图尺寸与截图尺寸一致，防止底部文本被裁剪。
+        from ..capture.screenshot import get_screen_size as _get_phys_size
+        phys_w, phys_h = _get_phys_size()
+        screen_w, screen_h = phys_w, phys_h
+        screen_x, screen_y = 0, 0
         self._screen_w = screen_w
         self._screen_h = screen_h
 
@@ -176,10 +210,39 @@ class OverlayWindow(wx.Frame):
             style=wx.NO_BORDER | wx.STAY_ON_TOP | wx.FRAME_NO_TASKBAR,
         )
 
+        # DPI 适配: main.py 用 shcore.SetProcessDpiAwareness(2) 设为 PER_MONITOR_AWARE。
+        # 该模式下全部坐标系为物理像素:
+        #   - SetSize() = 物理像素
+        #   - UpdateLayeredWindow 的 src_size = 物理像素
+        #   - item.x/y/w/h = 物理像素 (来自 OCR 在物理截图上检测)
+        self._dpi_scale = _get_dpi_scale_for_window()
+        if self._dpi_scale <= 0:
+            self._dpi_scale = 1.0
+        self.SetSize((screen_w, screen_h))
+        self.SetPosition((0, 0))
+        print(f"[Overlay] Fullscreen physical={screen_w}x{screen_h} dpi_scale={self._dpi_scale:.3f}")
+        import sys; sys.stdout.flush()
+
+        # 监听 WM_DPICHANGED 消息 — 窗口跨显示器时缩放可能变化
+        self.Bind(wx.EVT_DPI_CHANGED, self._on_dpi_changed)
+
         # 设置窗口扩展样式
         self._setup_window()
 
         # 窗口不立即显示，由 pipeline 生命周期控制显示时机
+
+    def _on_dpi_changed(self, event):
+        """DPI 缩放变化时重新校准（跨显示器拖动时）"""
+        new_scale = _get_dpi_scale_for_window(self.GetHandle())
+        if abs(new_scale - self._dpi_scale) > 0.01:
+            print(f"[Overlay] DPI changed: {self._dpi_scale:.3f} -> {new_scale:.3f}")
+            self._dpi_scale = new_scale
+            if self.IsShown():
+                if self._calibration_mode:
+                    self._render_calibration_layered_window()
+                elif self._items:
+                    self._render_to_layered_window()
+        event.Skip()
 
     def _setup_window(self):
         """设置窗口扩展样式"""
@@ -311,15 +374,18 @@ class OverlayWindow(wx.Frame):
         """
         将覆盖项渲染到 32 位 per-pixel alpha 位图，通过 UpdateLayeredWindow 显示。
 
-        流程：
-        1. 创建 32 位 RGBA 位图并用 GDI+ 绘制
-        2. 使用 numpy 高效转换为 BGRA 格式
-        3. 调用 UpdateLayeredWindow 将位图合成到屏幕
+        PER_MONITOR_AWARE 模式 (shcore.SetProcessDpiAwareness(2)):
+        - 所有坐标系统一为物理像素
+        - bitmap 尺寸 = 物理像素 (screen_w x screen_h)
+        - item.x/y/w/h = 物理像素 (OCR 在物理截图上检测)
+        - UpdateLayeredWindow: pt_dst, src_size = 物理像素
+        - 字号 = 配置字号 (Windows 会用原生 DPI 渲染, 如 120 DPI)
         """
         if sys.platform != "win32" or not self.IsShown():
             return
 
-        w, h = self._screen_w, self._screen_h
+        w = max(1, int(round(self._screen_w)))
+        h = max(1, int(round(self._screen_h)))
 
         # 创建 32 位 RGBA 位图 — 使用 wx.Image 确保 alpha 通道被正确初始化
         image = wx.Image(w, h)
@@ -353,7 +419,7 @@ class OverlayWindow(wx.Frame):
         # 堆叠检测缩小：计算重叠组的缩小字号（结果写入 item.font_size）
         self._compute_shrink_font_sizes(gc)
 
-        # 绘制所有文本项
+        # 绘制所有文本项（物理坐标）
         font = self._get_font()
         gc.SetFont(font, self._text_color)
         for item in self._items:
@@ -383,13 +449,10 @@ class OverlayWindow(wx.Frame):
             print(f"[Overlay] Pixel conversion error: {e}")
             return
 
-        # 调用 UpdateLayeredWindow
+        # 调用 UpdateLayeredWindow — 全部用 logical 像素
         hwnd = self.GetHandle()
         screen_dc = wx.ScreenDC()
-        hdc_screen = screen_dc.GetHDC()
-        # GetHDC() 返回原始 GDI HDC（虽然标记为 deprecated，但
-        # GetHandle() 返回的不是 HDC 而是 wx 内部句柄，无法用于 GDI API）
-        # ctypes argtypes 已设为 wintypes.HDC，64 位句柄可安全传递
+        hdc_screen = screen_dc.GetHandle()
 
         try:
             src_dc = _gdi32.CreateCompatibleDC(hdc_screen)
@@ -432,6 +495,7 @@ class OverlayWindow(wx.Frame):
             blend.SourceConstantAlpha = 255
             blend.AlphaFormat = 1  # AC_SRC_ALPHA
 
+            # 全部使用物理像素
             pt_dst = _POINT(0, 0)
             src_size = _SIZE(w, h)
             pt_src = _POINT(0, 0)
@@ -492,6 +556,39 @@ class OverlayWindow(wx.Frame):
             )
         return self._font_cache[size]
 
+    def measure_text_block_height(self, items: list, font_size: int) -> int:
+        """测量一组 OverlayItem 在指定字号下的总渲染高度（含行间距）
+
+        支持文本内含换行符 \\n：逐行累加高度。
+
+        Args:
+            items: OverlayItem 列表
+            font_size: 字号（点）
+
+        Returns:
+            总像素高度（所有 item 高度之和 + 间距）
+        """
+        if not items:
+            return 0
+        font = self._get_font_for_size(font_size)
+        dummy_dc = wx.ScreenDC()
+        dummy_dc.SetFont(font)
+        total_h = 0
+        for item in items:
+            if item.text:
+                # 多行文本逐行测量累加
+                line_height_total = 0
+                for line in item.text.split("\n"):
+                    if line:
+                        tw, th, _, _ = dummy_dc.GetFullTextExtent(line)
+                        line_height_total += th + 8  # padding * 2
+                    else:
+                        line_height_total += font_size + 8
+                total_h += line_height_total
+            else:
+                total_h += item.h + 4
+        return total_h + 4 * (len(items) - 1)  # item 间距
+
     @staticmethod
     def _rects_overlap(
         r1: tuple[int, int, int, int],
@@ -523,10 +620,7 @@ class OverlayWindow(wx.Frame):
     def _compute_item_rect(
         self, gc: wx.GraphicsContext, item: OverlayItem, font_size: int,
     ) -> tuple[int, int, int, int]:
-        """计算 item 在给定字号下的背景矩形坐标 (x, y, w, h)
-
-        逻辑与 _draw_item 完全一致，用于堆叠检测中的尺寸测量。
-        """
+        """计算 item 在给定字号下的背景矩形坐标 (x, y, w, h) — 物理像素"""
         padding = 4
         margin = 2
         x = item.x - margin
@@ -541,7 +635,7 @@ class OverlayWindow(wx.Frame):
         return (x, y, rect_w, rect_h)
 
     def _compute_shrink_font_sizes(self, gc: wx.GraphicsContext):
-        """检测堆叠重叠并计算每个 item 的缩小字号
+        """检测堆叠重叠并计算每个 item 的缩小字号 — 物理像素
 
         流程：
         1. 计算所有 item 在配置字号下的背景矩形
@@ -549,8 +643,6 @@ class OverlayWindow(wx.Frame):
         3. BFS 查找连通分量（重叠组）
         4. 对每组从配置字号向下迭代，直到组内无重叠或达到最小字号
         5. 将结果字号写入 item.font_size
-
-        整段包裹 try-except 防止 GDI+ 原生崩溃导致进程退出。
         """
         if not self._stack_shrink:
             return
@@ -559,7 +651,6 @@ class OverlayWindow(wx.Frame):
             return
 
         try:
-            # Step 1: 计算初始矩形
             rects = [self._compute_item_rect(gc, item, self._font_size) for item in self._items]
 
             # Step 2: 构建重叠邻接表（仅含文本的 item 参与重叠检测）
@@ -630,12 +721,12 @@ class OverlayWindow(wx.Frame):
 
         即使译文为空，也绘制背景矩形以遮盖原文区域。
         支持 item 级别的字号覆盖（堆叠检测缩小用）。
+        全部使用物理像素坐标系。
         """
         padding = 4
         margin = 2
         x, y = item.x - margin, item.y - margin
 
-        # 计算背景矩形尺寸：有文本时匹配文本大小，无文本时覆盖原始文本框
         if item.text:
             font_size = item.font_size if item.font_size is not None else self._font_size
             font = self._get_font_for_size(font_size)
@@ -643,7 +734,6 @@ class OverlayWindow(wx.Frame):
             try:
                 tw, th, _, _ = gc.GetFullTextExtent(item.text)
             except Exception:
-                # GetFullTextExtent 失败时使用保守估计
                 tw, th = font_size * len(item.text), font_size + 4
             rect_w = tw + padding * 2
             rect_h = th + padding * 2
@@ -651,19 +741,204 @@ class OverlayWindow(wx.Frame):
             rect_w = item.w + margin * 2
             rect_h = item.h + margin * 2
 
-        # 1. 先绘制高不透明度背景，遮盖原文（总是绘制，即使译文为空）
+        # 1. 绘制背景遮盖原文
         bg_color = wx.Colour(self._bg_color.Red(), self._bg_color.Green(), self._bg_color.Blue(), self._bg_opacity)
         gc.SetBrush(wx.Brush(bg_color))
         gc.SetPen(wx.Pen(wx.Colour(0, 0, 0, 0)))
         gc.DrawRectangle(x, y, rect_w, rect_h)
 
-        # 2. 再在背景上绘制译文（仅当有文本时）
+        # 2. 绘制译文
         if item.text:
-            text_x = item.x + padding
-            text_y = item.y + padding
+            text_x = x + margin + padding
+            text_y = y + margin + padding
             gc.DrawText(item.text, text_x, text_y)
 
     # ── 向后兼容 ────────────────────────────────────────────────────
+
+    # ── 标定模式 ──────────────────────────────────────────────────
+
+    def set_calibration_items(
+        self, ocr_items: list[OverlayItem], overlay_items: list[OverlayItem],
+    ):
+        """
+        标定模式：同时渲染 OCR 检测框（红色）和覆盖层渲染框（绿色）。
+        OCR 框显示原文，覆盖层框显示译文，用于视觉比对偏移。
+
+        Args:
+            ocr_items: OCR 检测到的文本框（红色背景，显示原文）
+            overlay_items: 覆盖层实际渲染框（绿色背景，显示译文）
+        """
+        wx.CallAfter(self._set_calibration_impl, ocr_items, overlay_items)
+
+    def _set_calibration_impl(
+        self, ocr_items: list[OverlayItem], overlay_items: list[OverlayItem],
+    ):
+        self._calibration_mode = True
+        self._calib_ocr_items = ocr_items
+        self._calib_overlay_items = overlay_items
+        if self._user_hidden:
+            return
+        if not self.IsShown():
+            if ocr_items or overlay_items:
+                self.Show(True)
+            else:
+                return
+        self.Raise()
+        self._render_calibration_layered_window()
+
+    def _render_calibration_layered_window(self):
+        """标定模式渲染：红绿双色框分别绘制 OCR 和 Overlay 位置（物理像素）"""
+        if sys.platform != "win32" or not self.IsShown():
+            return
+        w = max(1, int(round(self._screen_w)))
+        h = max(1, int(round(self._screen_h)))
+        image = wx.Image(w, h)
+        image.InitAlpha()
+        image.SetData(b'\x00' * (w * h * 3))
+        image.SetAlpha(b'\x00' * (w * h))
+        bitmap = wx.Bitmap(image, 32)
+        if not bitmap.IsOk():
+            return
+        mdc = wx.MemoryDC()
+        mdc.SelectObject(bitmap)
+        gc = wx.GraphicsContext.Create(mdc)
+        if gc is None:
+            mdc.SelectObject(wx.NullBitmap)
+            return
+        gc.SetBrush(wx.Brush(wx.Colour(0, 0, 0, 0)))
+        gc.SetPen(wx.Pen(wx.Colour(0, 0, 0, 0)))
+        gc.DrawRectangle(0, 0, w, h)
+
+        font = self._get_font()
+
+        # 1. OCR 红色框
+        for item in self._calib_ocr_items:
+            x, y = item.x - 2, item.y - 2
+            if item.text:
+                gc.SetFont(font, _CALIB_OCR_TEXT)
+                try:
+                    tw, th, _, _ = gc.GetFullTextExtent(item.text)
+                except Exception:
+                    tw, th = self._font_size * len(item.text), self._font_size + 4
+                rect_w = tw + 8
+                rect_h = th + 8
+                text_x = x + 6
+                text_y = y + 6
+            else:
+                rect_w = item.w + 4
+                rect_h = item.h + 4
+                text_x, text_y = x, y
+            bg = wx.Colour(_CALIB_OCR_BG.Red(), _CALIB_OCR_BG.Green(),
+                           _CALIB_OCR_BG.Blue(), _CALIB_OCR_BG.Alpha())
+            gc.SetBrush(wx.Brush(bg))
+            gc.SetPen(wx.Pen(wx.Colour(255, 0, 0, 180), 1))
+            gc.DrawRectangle(x, y, rect_w, rect_h)
+            if item.text:
+                gc.SetFont(font, _CALIB_OCR_TEXT)
+                gc.DrawText(item.text, text_x, text_y)
+
+        # 2. Overlay 绿色框
+        for item in self._calib_overlay_items:
+            x, y = item.x - 2, item.y - 2
+            if item.text:
+                gc.SetFont(font, _CALIB_OVERLAY_TEXT)
+                try:
+                    tw, th, _, _ = gc.GetFullTextExtent(item.text)
+                except Exception:
+                    tw, th = self._font_size * len(item.text), self._font_size + 4
+                rect_w = tw + 8
+                rect_h = th + 8
+                text_x = x + 6
+                text_y = y + 6
+            else:
+                rect_w = item.w + 4
+                rect_h = item.h + 4
+                text_x, text_y = x, y
+            bg = wx.Colour(_CALIB_OVERLAY_BG.Red(), _CALIB_OVERLAY_BG.Green(),
+                           _CALIB_OVERLAY_BG.Blue(), _CALIB_OVERLAY_BG.Alpha())
+            gc.SetBrush(wx.Brush(bg))
+            gc.SetPen(wx.Pen(wx.Colour(0, 255, 0, 180), 1))
+            gc.DrawRectangle(x, y, rect_w, rect_h)
+            if item.text:
+                gc.SetFont(font, _CALIB_OVERLAY_TEXT)
+                gc.DrawText(item.text, text_x, text_y)
+
+        del gc
+        mdc.SelectObject(wx.NullBitmap)
+
+        try:
+            img = bitmap.ConvertToImage()
+            rgb = np.frombuffer(img.GetData(), dtype=np.uint8).reshape(h, w, 3)
+            alpha = np.frombuffer(img.GetAlpha(), dtype=np.uint8).reshape(h, w, 1)
+            bgra = np.dstack([
+                rgb[:, :, 2], rgb[:, :, 1], rgb[:, :, 0], alpha[:, :, 0],
+            ]).tobytes()
+        except Exception as e:
+            print(f"[Overlay] Calibration pixel conversion error: {e}")
+            import sys; sys.stdout.flush()
+            return
+
+        hwnd = self.GetHandle()
+        screen_dc = wx.ScreenDC()
+        hdc_screen = screen_dc.GetHandle()
+        try:
+            src_dc = _gdi32.CreateCompatibleDC(hdc_screen)
+            if not src_dc:
+                print("[Overlay] Calibration CreateCompatibleDC failed")
+                import sys; sys.stdout.flush()
+                return
+            bi = _BITMAPINFOHEADER()
+            bi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            bi.biWidth = w
+            bi.biHeight = -h
+            bi.biPlanes = 1
+            bi.biBitCount = 32
+            bi.biCompression = 0
+            ppv_bits = ctypes.c_void_p()
+            h_bmp = _gdi32.CreateDIBSection(
+                src_dc, ctypes.byref(bi), 0, ctypes.byref(ppv_bits), None, 0,
+            )
+            if not h_bmp or not ppv_bits:
+                _gdi32.DeleteDC(src_dc)
+                return
+            ctypes.memmove(ppv_bits, bgra, len(bgra))
+            old_bmp = _gdi32.SelectObject(src_dc, h_bmp)
+            blend = _BLENDFUNCTION()
+            blend.BlendOp = 0
+            blend.BlendFlags = 0
+            blend.SourceConstantAlpha = 255
+            blend.AlphaFormat = 1
+            pt_dst = _POINT(0, 0)
+            src_size = _SIZE(w, h)
+            pt_src = _POINT(0, 0)
+            _user32.UpdateLayeredWindow(
+                hwnd, hdc_screen, ctypes.byref(pt_dst), ctypes.byref(src_size),
+                src_dc, ctypes.byref(pt_src), 0, ctypes.byref(blend), ULW_ALPHA,
+            )
+            _gdi32.SelectObject(src_dc, old_bmp)
+            _gdi32.DeleteObject(h_bmp)
+            _gdi32.DeleteDC(src_dc)
+        except Exception as e:
+            print(f"[Overlay] Calibration render error: {e}")
+            import traceback; traceback.print_exc()
+            import sys; sys.stdout.flush()
+        finally:
+            del screen_dc
+
+    def exit_calibration(self):
+        """退出标定模式，返回到正常覆盖层渲染"""
+        wx.CallAfter(self._exit_calibration_impl)
+
+    def _exit_calibration_impl(self):
+        self._calibration_mode = False
+        self._calib_ocr_items = []
+        self._calib_overlay_items = []
+        if self._items:
+            self._render_to_layered_window()
+        elif self.IsShown():
+            self._render_to_layered_window()
+
+    # ── 向后兼容 ──────────────────────────────────────────────────
 
     def update_items(self, items: list[OverlayItem]):
         """更新覆盖层显示的文本项（向后兼容）"""

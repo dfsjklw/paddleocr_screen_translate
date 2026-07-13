@@ -19,6 +19,7 @@ import wx
 from src.python.config.settings import load_config, AppConfig
 from src.python.gui.main_window import MainWindow, TrayIcon
 from src.python.gui.region_selector import RegionSelector
+from src.python.gui.dpi_helper import dpi_scale
 from src.python.capture.screenshot import capture_fullscreen
 from src.python.overlay.overlay import OverlayWindow
 from src.python.pipeline.pipeline import Pipeline
@@ -60,6 +61,7 @@ class App(wx.App):
             on_hold_hide_release=self._on_hold_hide_release,
             on_region_start=self._on_region_start,
             on_region_done=self._on_region_done,
+            on_region_rt=self._on_region_rt,
         )
 
         # 设置 OCR 和翻译结果回调
@@ -71,6 +73,10 @@ class App(wx.App):
             if self._window:
                 self._window.update_translation_result(cid, pairs, tms)
 
+        def on_image_preview(source, frame):
+            if self._window:
+                self._window.update_image_preview(source, frame)
+
         # 主流水线
         self._pipeline = Pipeline(
             config,
@@ -79,6 +85,7 @@ class App(wx.App):
             on_cycle_complete=self._on_cycle,
             on_ocr_result=on_ocr_result,
             on_translation_result=on_translation_result,
+            on_image_preview=on_image_preview,
         )
 
         self._window.Show(True)
@@ -95,6 +102,12 @@ class App(wx.App):
     def _start_pipeline(self):
         """初始化并启动流水线"""
         if not self._pipeline.is_running:
+            # 拦截：检查是否配置了摄像头
+            if not self._window.is_camera_configured():
+                wx.MessageBox(tr("dlg.no_camera_msg"),
+                              tr("dlg.no_camera_title"),
+                              wx.OK | wx.ICON_WARNING)
+                return
             # 先将 GUI 上所有参数写回 config
             if self._window:
                 self._window.sync_config_from_gui()
@@ -104,6 +117,12 @@ class App(wx.App):
                 wx.MessageBox(tr("dlg.init_failed"), tr("dlg.error_title"),
                               wx.OK | wx.ICON_ERROR)
                 return
+            # 更新 GUI 显示摄像头实际分辨率
+            if self._window:
+                actual_w = getattr(self._pipeline, '_camera_w', 0)
+                actual_h = getattr(self._pipeline, '_camera_h', 0)
+                if actual_w > 0 and actual_h > 0:
+                    self._window.update_actual_camera_resolution(actual_w, actual_h)
             self._pipeline.start()
 
     def _single_translate(self):
@@ -225,6 +244,52 @@ class App(wx.App):
             self._window._region_in_progress = False
             wx.CallAfter(lambda: self._window._btn_region.Enable(True))
 
+    def _on_region_rt(self):
+        """区域实时翻译按钮回调"""
+        # 已在运行 → 重新选择区域
+        if self._pipeline.is_region_rt_running:
+            self._pipeline.stop_region_rt()
+            wx.CallLater(100, self._show_region_rt_selector)
+        else:
+            self._show_region_rt_selector()
+
+    def _show_region_rt_selector(self):
+        """显示区域选择器并启动区域实时翻译"""
+        self._overlay.clear()
+        self._on_status("Region: selecting")
+        if self._window and self._window.IsShown():
+            self._window.Hide()
+        wx.CallLater(200, self._do_region_rt_select)
+
+    def _do_region_rt_select(self):
+        """显示 RegionSelector"""
+        RegionSelector(
+            on_region_selected=self._on_region_rt_selected,
+            on_cancel=self._on_region_rt_cancelled,
+        )
+
+    def _on_region_rt_selected(self, left: int, top: int, width: int, height: int,
+                                frame):
+        """用户完成区域选择 — 启动区域实时翻译"""
+        if self._window:
+            self._window.Show()
+            self._window.Raise()
+            self._window.sync_config_from_gui()
+        self._overlay.apply_config(self._config.overlay)
+        if self._window:
+            self._window._region_rt_running = True
+        self._pipeline.start_region_rt(
+            region_left=left, region_top=top,
+            region_w=width, region_h=height,
+        )
+
+    def _on_region_rt_cancelled(self):
+        """用户取消区域选择"""
+        if self._window:
+            self._window.Show()
+            self._window.Raise()
+        self._on_status("Ready")
+
     def _on_single_start(self):
         """单次翻译开始"""
         if self._window:
@@ -239,11 +304,18 @@ class App(wx.App):
             wx.CallAfter(lambda: self._window._btn_single.Enable(True))
 
     def _toggle_pause(self):
-        if self._pipeline.is_running:
+        if self._pipeline.is_region_rt_running:
+            self._pipeline.toggle_region_rt_pause()
+        elif self._pipeline.is_running:
             self._pipeline.toggle_pause()
 
     def _stop_pipeline(self):
-        self._pipeline.stop()
+        if self._pipeline.is_region_rt_running:
+            self._pipeline.stop_region_rt()
+        else:
+            self._pipeline.stop()
+        if self._window:
+            self._window.update_actual_camera_resolution(0, 0)
 
     def _on_status(self, status: str):
         if self._window:
@@ -299,14 +371,56 @@ def main():
         config_path = os.path.join(_BASE_DIR, "config.yaml")
         config = load_config(config_path)
 
-    # DPI 感知 (Win10+)
+    # DPI 感知 —— 必须在 import wx 和创建任何窗口前设置
+    # 关键: 用 shcore.SetProcessDpiAwareness(2) (Win8.1+), 而不是
+    # user32.SetProcessDpiAwarenessContext (在 python.exe 上经常失败).
+    # 进程变为 PER_MONITOR_AWARE 后:
+    #   - wx 看到物理屏幕尺寸 (如 1920x1080)
+    #   - SetSize() 使用物理像素
+    #   - UpdateLayeredWindow 传入物理像素
+    #   - 字体按原生 DPI 渲染 (如 120 DPI), 不再模糊
     if sys.platform == "win32":
+        import ctypes
         try:
-            import ctypes
-            # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-            ctypes.windll.user32.SetProcessDpiAwarenessContext(-4)
-        except Exception:
-            pass
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_AWARE
+            print("[Main] shcore.SetProcessDpiAwareness(2) OK (PER_MONITOR_AWARE)")
+        except Exception as _e:
+            print(f"[Main] SetProcessDpiAwareness failed: {_e}")
+        # 自检
+        try:
+            _aware = ctypes.c_int(0)
+            ctypes.windll.shcore.GetProcessDpiAwareness(
+                ctypes.c_void_p(-1), ctypes.byref(_aware),
+            )
+            print(f"[Main] Process DPI awareness = {_aware.value} "
+                  f"({'UNAWARE!' if _aware.value == 0 else 'OK'})")
+        except Exception as _e:
+            print(f"[Main] Self-check skipped: {_e}")
+
+    # ── 系统信息日志（屏幕尺寸、DPI） ──
+    try:
+        from src.python.capture.screenshot import (
+            get_screen_size, get_dpi_info, get_virtual_screen_bounds,
+        )
+        phys_w, phys_h = get_screen_size()
+        print(f"[Main] Physical screen: {phys_w}x{phys_h} (GetSystemMetrics)")
+
+        virt = get_virtual_screen_bounds()
+        print(f"[Main] Virtual screen: x={virt['x']} y={virt['y']} {virt['w']}x{virt['h']}")
+
+        dpi = get_dpi_info()
+        if "scale_percent" in dpi:
+            print(f"[Main] DPI scaling: {dpi['scale_percent']}% (factor={dpi['scale_factor']})")
+        if "system_dpi" in dpi:
+            print(f"[Main] System DPI: {dpi['system_dpi']}")
+    except Exception as e:
+        print(f"[Main] Screen info query failed: {e}")
+
+    try:
+        _ds = dpi_scale()
+        print(f"[Main] DPI scale: {_ds:.2f} ({_ds*100:.0f}%)")
+    except Exception as e:
+        print(f"[Main] DPI scale query failed: {e}")
 
     print(f"[Main] Config loaded: translator={config.translator.backend}")
     print(f"[Main] Translator: {config.translator.backend} @ {config.translator.llama.url}")
@@ -314,9 +428,35 @@ def main():
     print(f"[Main] UI language: {config.gui.ui_language}")
 
     # 启动应用
+    print(f"[Main] Starting wx.App...")
+    if sys.stdout: sys.stdout.flush()
     app = App(config, console_logger=_console_logger)
+    print(f"[Main] wx.App started, entering MainLoop")
+    if sys.stdout: sys.stdout.flush()
     app.MainLoop()
+    print(f"[Main] MainLoop exited")
+    if sys.stdout: sys.stdout.flush()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        import traceback
+        import os
+        # 使用 _BASE_DIR（exe 所在目录），即 config.yaml 和模型目录位置
+        base = _BASE_DIR
+        error_log = os.path.join(base, "logs", "startup_error.log")
+        os.makedirs(os.path.dirname(error_log), exist_ok=True)
+        with open(error_log, "w", encoding="utf-8") as f:
+            f.write(f"Startup error at {__import__('datetime').datetime.now().isoformat()}\n")
+            f.write(f"Frozen: {getattr(sys, 'frozen', False)}\n")
+            f.write(f"Executable: {sys.executable}\n")
+            f.write(f"BASE_DIR: {_BASE_DIR}\n")
+            traceback.print_exc(file=f)
+        with open(error_log, "a", encoding="utf-8") as f:
+            f.write(f"\nSys.path:\n")
+            for p in sys.path:
+                f.write(f"  {p}\n")
+        print(f"[FATAL] Startup failed. Check {error_log}", file=sys.__stderr__)
+        sys.exit(1)

@@ -64,3 +64,9 @@ ncnn_ocr/weights/
 
 # ── OCR 输出 ──
 output/
+
+RELEASE_v2.md
+
+# Test directory (unit/screenshots/tests)
+test/
+dpi_test_screenshot.png

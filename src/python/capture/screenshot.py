@@ -78,11 +78,33 @@ class _BITMAPINFOHEADER(ctypes.Structure):
 SM_CXSCREEN = 0
 SM_CYSCREEN = 1
 
+# GetDeviceCaps 常量 — DESKTOPHORZRES/VERTRES 返回真实物理像素,
+# 不受 DPI 虚拟化影响 (跟 HORZRES/VERTRES 不同).
+DESKTOPHORZRES = 118
+DESKTOPVERTRES = 117
+
+# 设置 GetDeviceCaps 的 argtypes/restype 防止 ctypes 在 64-bit 进程里出错
+_gdi32.GetDeviceCaps.argtypes = [ctypes.wintypes.HDC, ctypes.c_int]
+_gdi32.GetDeviceCaps.restype = ctypes.c_int
+
 
 def get_screen_size() -> tuple[int, int]:
-    """获取主显示器尺寸（物理像素）。"""
-    w = _user32.GetSystemMetrics(SM_CXSCREEN)
-    h = _user32.GetSystemMetrics(SM_CYSCREEN)
+    """获取主显示器尺寸(真实物理像素)。
+
+    重要: GetSystemMetrics(SM_CXSCREEN) 在 DPI-aware 进程里
+    (SetProcessDpiAwarenessContext(-4) PER_MONITOR_AWARE_V2) 受
+    DPI 虚拟化影响,返回的是逻辑像素 (= 物理 / DPI 缩放)。
+    例如在 150% 缩放 + 1920x1080 物理屏幕上,返回的是 1280x720。
+
+    必须用 GetDeviceCaps(hdc, DESKTOPHORZRES) 拿真实物理像素,
+    才是覆盖层、摄像头分辨率、BitBlt 坐标应该用的尺寸。
+    """
+    hdc = _user32.GetDC(0)
+    try:
+        w = _gdi32.GetDeviceCaps(hdc, DESKTOPHORZRES)
+        h = _gdi32.GetDeviceCaps(hdc, DESKTOPVERTRES)
+    finally:
+        _user32.ReleaseDC(0, hdc)
     return w, h
 
 
@@ -157,4 +179,70 @@ def capture_screen_region(x: int, y: int, w: int, h: int) -> np.ndarray:
 def capture_fullscreen() -> np.ndarray:
     """截取全屏画面，返回 BGR numpy array。"""
     w, h = get_screen_size()
+    print(f"[Screenshot] Fullscreen capture: {w}x{h} (GetDeviceCaps.DESKTOPHORZRES)")
     return capture_screen_region(0, 0, w, h)
+
+
+def get_dpi_info() -> dict:
+    """查询系统 DPI 缩放信息"""
+    dpi = {}
+    try:
+        shcore = ctypes.windll.shcore
+        _user32 = ctypes.windll.user32
+        monitor = _user32.MonitorFromPoint(
+            ctypes.wintypes.POINT(0, 0), 0x00000001
+        )
+        scale = ctypes.c_uint32()
+        shcore.GetScaleFactorForMonitor(monitor, ctypes.byref(scale))
+        dpi["scale_percent"] = scale.value
+        dpi["scale_factor"] = scale.value / 100.0
+    except Exception as e:
+        dpi["scale_percent_error"] = str(e)
+    try:
+        dpi_val = _user32.GetDpiForSystem()
+        dpi["system_dpi"] = dpi_val
+    except Exception as e:
+        dpi["system_dpi_error"] = str(e)
+    return dpi
+
+
+def get_virtual_screen_bounds() -> dict:
+    """获取虚拟屏幕边界（多显示器场景）
+
+    SM_XVIRTUALSCREEN / SM_YVIRTUALSCREEN / SM_CXVIRTUALSCREEN / SM_CYVIRTUALSCREEN
+    返回整个虚拟桌面的边界，包含所有显示器。
+    """
+    SM_XVIRTUALSCREEN = 76
+    SM_YVIRTUALSCREEN = 77
+    SM_CXVIRTUALSCREEN = 78
+    SM_CYVIRTUALSCREEN = 79
+    return {
+        "x": _user32.GetSystemMetrics(SM_XVIRTUALSCREEN),
+        "y": _user32.GetSystemMetrics(SM_YVIRTUALSCREEN),
+        "w": _user32.GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        "h": _user32.GetSystemMetrics(SM_CYVIRTUALSCREEN),
+    }
+
+
+def get_obs_output_resolution() -> tuple[int, int] | None:
+    """读取 OBS global.ini 配置文件，获取输出分辨率（OutputCX/OutputCY）
+
+    Returns:
+        (output_w, output_h) 或 None（OBS 未安装或配置文件不存在）
+    """
+    try:
+        import configparser
+        path = os.path.expandvars(r'%APPDATA%\obs-studio\global.ini')
+        if not os.path.isfile(path):
+            return None
+        cfg = configparser.ConfigParser()
+        cfg.read(path, encoding='utf-8')
+        if not cfg.has_section('Video'):
+            return None
+        ow = cfg.getint('Video', 'OutputCX', fallback=0)
+        oh = cfg.getint('Video', 'OutputCY', fallback=0)
+        if ow <= 0 or oh <= 0:
+            return None
+        return (ow, oh)
+    except Exception:
+        return None

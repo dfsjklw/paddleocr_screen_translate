@@ -10,7 +10,7 @@ import numpy as np
 import wx
 from typing import Optional, Callable
 
-from ..capture.screenshot import capture_screen_region, get_screen_size
+from ..capture.screenshot import capture_screen_region, get_screen_size, get_dpi_info, get_virtual_screen_bounds
 from ..i18n import tr
 
 
@@ -69,23 +69,27 @@ class RegionSelector(wx.Frame):
         except Exception as e:
             print(f"[RegionSelector] Win32 full-screen capture failed: {e}")
 
-        # Screen dimensions
+        # main.py 用 shcore.SetProcessDpiAwareness(2) 设为 PER_MONITOR_AWARE。
+        # 该模式下所有坐标系统一为物理像素:
+        #   - SetSize() / GetClientSize() = 物理像素
+        #   - DrawBitmap() / DrawRectangle() = 物理像素
+        #   - event.GetX/Y() = 物理像素
         self._screen_w, self._screen_h = get_screen_size()
 
-        # Selection state
         self._start_x: int = -1
         self._start_y: int = -1
         self._end_x: int = -1
         self._end_y: int = -1
         self._dragging: bool = False
 
-        # Create fullscreen frame
         style = wx.NO_BORDER | wx.STAY_ON_TOP | wx.FRAME_NO_TASKBAR
         super().__init__(None, title=tr("region_selector.title"), style=style)
+
+        # 全屏物理像素
         self.SetSize((self._screen_w, self._screen_h))
         self.SetPosition((0, 0))
+        print(f"[RegionSelector] Fullscreen physical={self._screen_w}x{self._screen_h}")
 
-        # Main panel
         panel = wx.Panel(self, size=(self._screen_w, self._screen_h))
         panel.SetBackgroundStyle(wx.BG_STYLE_PAINT)
 
@@ -106,7 +110,12 @@ class RegionSelector(wx.Frame):
     # ── Event Handlers ────────────────────────────────────────────
 
     def _on_paint(self, event):
-        """Paint the dimmed screenshot with clear selection rectangle."""
+        """Paint the dimmed screenshot with clear selection rectangle.
+
+        PER_MONITOR_AWARE 模式下全部使用物理像素坐标系:
+        - DrawBitmap / DrawRectangle: 物理像素
+        - event.GetX/Y: 物理像素
+        """
         dc = wx.AutoBufferedPaintDC(self.GetChildren()[0])
         gc = wx.GraphicsContext.Create(dc)
         if gc is None:
@@ -114,11 +123,11 @@ class RegionSelector(wx.Frame):
 
         w, h = self._screen_w, self._screen_h
 
-        # 1. Draw the original screenshot
+        # 1. 绘制全屏截图
         if self._screenshot_bmp and self._screenshot_bmp.IsOk():
             gc.DrawBitmap(self._screenshot_bmp, 0, 0, w, h)
 
-        # 2. Draw dim overlay — skip selection rectangle to show original
+        # 2. 暗色遮罩 — 选中区域留空显示原图
         dim_color = wx.Colour(0, 0, 0, self.DIM_ALPHA)
         brush = gc.CreateBrush(wx.Brush(dim_color))
         gc.SetBrush(brush)
@@ -127,26 +136,26 @@ class RegionSelector(wx.Frame):
         if self._dragging and self._start_x >= 0 and self._end_x >= 0:
             rx, ry, rw, rh = self._get_selection_rect()
             if rw > 0 and rh > 0:
-                # Top
+                # 上
                 if ry > 0:
                     gc.DrawRectangle(0, 0, w, ry)
-                # Bottom
+                # 下
                 if ry + rh < h:
                     gc.DrawRectangle(0, ry + rh, w, h - ry - rh)
-                # Left
+                # 左
                 if rx > 0:
                     gc.DrawRectangle(0, ry, rx, rh)
-                # Right
+                # 右
                 if rx + rw < w:
                     gc.DrawRectangle(rx + rw, ry, w - rx - rw, rh)
 
-                # Selection border
+                # 选区边框
                 pen = wx.Pen(self.BORDER_COLOR, self.BORDER_WIDTH)
                 gc.SetPen(pen)
                 gc.SetBrush(wx.TRANSPARENT_BRUSH)
                 gc.DrawRectangle(rx, ry, rw, rh)
 
-                # Size label
+                # 尺寸标签
                 size_text = tr("region.dimensions", w=rw, h=rh)
                 font = wx.Font(11, wx.FONTFAMILY_DEFAULT,
                               wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD)
@@ -164,7 +173,7 @@ class RegionSelector(wx.Frame):
         else:
             gc.DrawRectangle(0, 0, w, h)
 
-        # 3. Instructions if not dragging
+        # 3. 提示文字
         if not self._dragging:
             instr = tr("region.instructions")
             lines = instr.split("\n")
@@ -219,19 +228,18 @@ class RegionSelector(wx.Frame):
             self._do_cancel()
             return
 
-        # Hide ourselves so we don't appear in the capture
+        # 自身隐藏后截图
         self.Hide()
 
-        # Capture the selected region using Win32 GDI (BitBlt)
+        print(f"[RegionSelector] Region selected: ({rx},{ry},{rw},{rh}) physical pixels")
+
+        # 直接用物理坐标截图
         try:
             frame = capture_screen_region(rx, ry, rw, rh)
         except Exception as e:
             print(f"[RegionSelector] Win32 region capture failed: {e}")
             self._do_cancel()
             return
-
-        print(f"[RegionSelector] Region selected: ({rx}, {ry}, {rw}, {rh}) "
-              f"via Win32 GDI BitBlt")
         self._on_region_selected(rx, ry, rw, rh, frame)
         self.Close()
 

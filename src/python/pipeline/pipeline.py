@@ -4,8 +4,9 @@ pipeline/pipeline.py — 核心翻译流水线调度
 完整流程：采集帧 → OCR 识别 → 翻译 → 清除旧覆盖 → 覆盖新文本
 支持：暂停/继续、差异检测跳过、周期计时
 """
+import os
 import threading
-import time
+import time as time_module
 import numpy as np
 import cv2
 from typing import Optional, Callable
@@ -16,6 +17,8 @@ from ..ocr import OcrEngine, OcrOutput, TextBox, create_ocr_engine
 from ..translator.translator import TranslatorBackend, create_translator, TranslationResult
 from ..overlay.overlay import OverlayWindow, OverlayItem
 from ..logger.cycle_logger import CycleLogger, CycleLog, TextBoxLog, Timer
+from ..logger.coordinate_logger import CoordinateLogger, get_screen_info, get_dpi_info
+from ..capture.screenshot import get_screen_size as _get_phys_size
 
 
 class Pipeline:
@@ -34,6 +37,7 @@ class Pipeline:
         on_cycle_complete: Optional[Callable[[CycleLog], None]] = None,
         on_ocr_result: Optional[Callable[[int, list, float, float], None]] = None,
         on_translation_result: Optional[Callable[[int, list, float], None]] = None,
+        on_image_preview: Optional[Callable[[str, Optional[np.ndarray]], None]] = None,
     ):
         self._config = config
         self._overlay = overlay
@@ -41,12 +45,14 @@ class Pipeline:
         self._on_cycle = on_cycle_complete or (lambda c: None)
         self._on_ocr = on_ocr_result or (lambda cid, boxes, det_ms, rec_ms: None)
         self._on_trans = on_translation_result or (lambda cid, pairs, ms: None)
+        self._on_image_preview = on_image_preview or (lambda src, img: None)
 
         # 模块
         self._capture: Optional[CaptureBackend] = None
         self._ocr: Optional[OcrEngine] = None
         self._translator: Optional[TranslatorBackend] = None
         self._logger: Optional[CycleLogger] = None
+        self._coord_logger: Optional[CoordinateLogger] = None
 
         # 状态
         self._running = False
@@ -56,6 +62,15 @@ class Pipeline:
 
         # 翻译结果缓存 (原文 → 译文)
         self._translation_cache: dict[str, str] = {}
+        # 摄像头实际分辨率（init 时记录，用于坐标缩放）
+        self._camera_w: int = 0
+        self._camera_h: int = 0
+
+        # 区域实时翻译模式：跳过 _execute_region_cycle_impl 内的 set_items
+        # 由 _region_rt_loop 统一整合文本后单次渲染
+        self._region_rt_mode = False
+        # 存储最近一次 OCR+翻译后的覆盖项（供 _region_rt_loop 整合）
+        self._region_rt_pending_items: list = []
 
     def init(self, skip_capture: bool = False) -> bool:
         """初始化所有子模块
@@ -72,11 +87,26 @@ class Pipeline:
                 if not self._capture.open():
                     self._on_status("Error: Camera open failed")
                     return False
+                # 如果设置了 prefer_screen_resolution，尝试以屏幕分辨率打开摄像头
+                if self._config.pipeline.prefer_screen_resolution:
+                    scr_w, scr_h = _get_phys_size()
+                    self._capture.set_preferred_resolution(scr_w, scr_h)
+
+                # 记录摄像头实际分辨率（用于坐标缩放）
+                import cv2 as _cv2
+                cap = getattr(self._capture, '_cap', None)
+                if cap is not None:
+                    self._camera_w = int(cap.get(_cv2.CAP_PROP_FRAME_WIDTH))
+                    self._camera_h = int(cap.get(_cv2.CAP_PROP_FRAME_HEIGHT))
+                    print(f"[Pipeline] Camera resolution: {self._camera_w}x{self._camera_h}")
+                    import sys; sys.stdout.flush()
             except Exception as e:
                 self._on_status(f"Error: {e}")
                 return False
         else:
             self._capture = None
+            self._camera_w = 0
+            self._camera_h = 0
 
         # 先关闭旧的 OCR 引擎（如果有），再创建新的
         if self._ocr is not None:
@@ -108,6 +138,12 @@ class Pipeline:
 
         # 日志
         self._logger = CycleLogger(self._config)
+        # 坐标调试日志器（避免重复创建）
+        log_dir = os.path.dirname(self._config.resolve_path(self._config.logging.path))
+        if self._coord_logger is not None:
+            try: self._coord_logger.close()
+            except Exception: pass
+        self._coord_logger = CoordinateLogger(log_dir)
 
         self._on_status("Ready")
         return True
@@ -201,8 +237,11 @@ class Pipeline:
             if on_start:
                 on_start()
             try:
+                # 发送帧到 GUI 预览（划屏翻译模式）
+                self._on_image_preview("region", frame)
+
                 self._on_status("Region: initializing...")
-                if not self.init():
+                if not self.init(skip_capture=True):
                     self._on_status("Region: init failed")
                     return
                 self._on_status("Region: capturing...")
@@ -243,6 +282,9 @@ class Pipeline:
             if on_start:
                 on_start()
             try:
+                # 发送帧到 GUI 预览（单次全屏截图模式）
+                self._on_image_preview("single", frame)
+
                 self._on_status("Single: initializing...")
                 if not self.init(skip_capture=True):
                     self._on_status("Single: init failed")
@@ -263,6 +305,196 @@ class Pipeline:
 
         threading.Thread(target=_fullscreen_shot, daemon=True).start()
 
+    def start_region_rt(self, region_left: int, region_top: int,
+                        region_w: int, region_h: int):
+        """启动区域实时翻译（在后台线程中运行周期性 OCR + 翻译）
+
+        与全屏实时翻译（_run_loop）互斥。
+        使用 GDI 屏幕截图获取指定区域，不适用 OBS 虚拟摄像头。
+
+        Args:
+            region_left: 区域左边界 x（物理像素）
+            region_top: 区域上边界 y（物理像素）
+            region_w: 区域宽度
+            region_h: 区域高度
+        """
+        if not hasattr(self, '_region_rt_running'):
+            self._region_rt_running = False
+
+        if self._region_rt_running:
+            return
+
+        self._region_rt_running = True
+        self._region_rt_paused = False
+        self._region_rt_mode = True
+        # 存储区域参数
+        self._region_rt_rect = (region_left, region_top, region_w, region_h)
+
+        self._thread = threading.Thread(
+            target=self._region_rt_loop, daemon=True
+        )
+        self._thread.start()
+        self._on_status("Region RT: initializing...")
+
+    def toggle_region_rt_pause(self):
+        """切换区域实时翻译暂停/继续"""
+        if not self.is_region_rt_running:
+            return
+        self._region_rt_paused = not self._region_rt_paused
+        if self._region_rt_paused:
+            self._overlay.hide_overlay()
+            self._on_status("Region RT: paused")
+        else:
+            self._on_status("Region RT: running")
+
+    def stop_region_rt(self):
+        """停止区域实时翻译（非阻塞：信号通知后台线程自行退出）"""
+        if not self._region_rt_running:
+            return
+        self._region_rt_running = False
+        self._region_rt_mode = False
+        self._region_rt_paused = False
+        # 不在这里 join！后台线程会在下一次循环检测时自行退出
+        # join 放在 shutdown() 中，避免阻塞 GUI 主线程
+        self._overlay.set_items([])
+        self._on_status("Region RT: stopped")
+
+    @property
+    def is_region_rt_running(self) -> bool:
+        return getattr(self, '_region_rt_running', False)
+
+    def _region_rt_loop(self):
+        """区域实时翻译主循环"""
+        from ..capture.screenshot import capture_screen_region, get_screen_size
+
+        region_left, region_top, region_w, region_h = self._region_rt_rect
+        interval = self._config.pipeline.cycle_interval
+
+        # 初始化 OCR + 翻译器
+        if not self.init(skip_capture=True):
+            self._on_status("Region RT: init failed")
+            self._region_rt_running = False
+            return
+
+        self._on_status("Region RT: running")
+
+        while self._region_rt_running:
+            if self._region_rt_paused:
+                time_module.sleep(0.1)
+                continue
+
+            cycle_start = time_module.perf_counter()
+
+            try:
+                # 1. 截取指定区域
+                from ..capture.screenshot import capture_screen_region
+                frame = capture_screen_region(
+                    region_left, region_top, region_w, region_h
+                )
+                self._on_image_preview("region_rt", frame)
+
+                # 2. OCR + 翻译 + 构建覆盖项
+                with self._lock:
+                    self._execute_region_cycle_impl(
+                        frame, region_left, region_top
+                    )
+
+                # 3. 文本整合：多 item 合并为单 item（含换行）
+                raw_items = self._region_rt_pending_items
+                merged_item = self._group_overlay_items(raw_items)
+
+                # 4. 计算布局 + 重定位覆盖层
+                scr_w, scr_h = get_screen_size()
+                if merged_item is not None:
+                    font_size = self._overlay._font_size
+                    block_h = self._overlay.measure_text_block_height(
+                        [merged_item], font_size
+                    )
+                    region_bottom = region_top + region_h
+
+                    # 判断能否放下方
+                    if region_bottom + block_h + 8 <= scr_h:
+                        merged_item.y = region_bottom + 8
+                        merged_item.x = region_left
+                    else:
+                        # 缩小字号再试
+                        while font_size > self._overlay._min_font_size:
+                            font_size -= 1
+                            block_h = self._overlay.measure_text_block_height(
+                                [merged_item], font_size
+                            )
+                            if region_bottom + block_h + 8 <= scr_h:
+                                break
+                        # 缩小后仍放不下方 → 放上方
+                        if region_bottom + block_h + 8 > scr_h:
+                            merged_item.y = region_top - block_h - 8
+                        else:
+                            merged_item.y = region_bottom + 8
+                        merged_item.x = region_left
+                        merged_item.font_size = font_size
+
+                    self._overlay.set_items([merged_item])
+
+            except Exception as e:
+                self._on_status(f"Region RT: error: {e}")
+                import traceback
+                traceback.print_exc()
+
+            # 周期等待
+            elapsed = time_module.perf_counter() - cycle_start
+            sleep_time = interval - elapsed
+            if sleep_time > 0:
+                time_module.sleep(sleep_time)
+
+        self._region_rt_running = False
+
+    @staticmethod
+    def _group_overlay_items(items: list):
+        """将多个覆盖项整合为单个 OverlayItem（文本内含换行）
+
+        策略：
+        1. 按 item 中心 Y 坐标分组（容差 15px），同行为水平相邻
+        2. 行内按 X 排序，用空格连接文本
+        3. 不同行用换行符 \\n 连接为一个字符串
+        4. 返回单个 OverlayItem，x/y/w/h 为临时值（调用方负责重定位）
+
+        Returns:
+            OverlayItem | None: 整合后的单 item，无输入时返回 None
+        """
+        if not items:
+            return None
+
+        y_tolerance = 15
+
+        rows: dict[int, list] = {}
+        for item in items:
+            y_center = item.y + item.h // 2
+            row_key = round(y_center / y_tolerance) * y_tolerance
+            if row_key not in rows:
+                rows[row_key] = []
+            rows[row_key].append(item)
+
+        lines = []
+        for row_key in sorted(rows.keys()):
+            row_items = sorted(rows[row_key], key=lambda it: it.x)
+            line_text = " ".join(it.text for it in row_items if it.text)
+            if line_text:
+                lines.append(line_text)
+
+        merged_text = "\n".join(lines)
+        if not merged_text:
+            return None
+
+        first = items[0]
+        return type(first)(
+            x=first.x,
+            y=first.y,
+            w=first.w,
+            h=first.h,
+            text=merged_text,
+            original_text=merged_text,
+        )
+
     @property
     def is_paused(self) -> bool:
         return self._paused
@@ -280,6 +512,9 @@ class Pipeline:
             self._ocr.shutdown()
         if self._logger:
             self._logger.close()
+        if self._coord_logger is not None:
+            self._coord_logger.close()
+            self._coord_logger = None
         self._overlay.set_items([])
 
     def _run_loop(self):
@@ -288,17 +523,17 @@ class Pipeline:
 
         while self._running:
             if self._paused:
-                time.sleep(0.1)
+                time_module.sleep(0.1)
                 continue
 
-            cycle_start = time.perf_counter()
+            cycle_start = time_module.perf_counter()
             self._execute_cycle()
 
             # 等待剩余时间以维持周期
-            elapsed = time.perf_counter() - cycle_start
+            elapsed = time_module.perf_counter() - cycle_start
             sleep_time = interval - elapsed
             if sleep_time > 0:
-                time.sleep(sleep_time)
+                time_module.sleep(sleep_time)
 
     def _execute_cycle(self):
         """执行一个完整的翻译周期（线程安全）"""
@@ -320,6 +555,9 @@ class Pipeline:
             cycle_log.skip_reason = "no_frame"
             self._logger.write_cycle(cycle_log)
             return
+
+        # 发送帧到 GUI 预览（仅连续采集模式）
+        self._on_image_preview("continuous", frame)
 
         # ── 2. OCR ──
         timer.start()
@@ -364,6 +602,9 @@ class Pipeline:
                     (p[0] * inv_upscale, p[1] * inv_upscale) for p in box.points
                 ]
 
+        # 摄像头→屏幕坐标缩放（仅在连续采集模式下启用）
+        self._apply_camera_screen_scale(boxes)
+
         # 过滤无意义的文本片段
         boxes = self._filter_meaningless_boxes(boxes)
 
@@ -381,6 +622,25 @@ class Pipeline:
             self._overlay.set_items([])  # 原子清除（线程安全）
             self._logger.write_cycle(cycle_log)
             return
+
+        # 坐标调试日志：OCR 文本框位置
+        ocr_box_list = []
+        for i, tb in enumerate(boxes):
+            x, y, w, h = tb.bounding_rect
+            ocr_box_list.append({
+                "index": i,
+                "text": tb.text,
+                "bbox": [x, y, w, h],
+                "points": [(float(p[0]), float(p[1])) for p in tb.points],
+                "det_score": tb.det_score,
+                "rec_score": tb.rec_score,
+            })
+        if self._coord_logger is not None:
+            self._coord_logger.record(
+                mode="continuous",
+                ocr_boxes=ocr_box_list,
+                frame_size=(orig_w, orig_h),
+            )
 
         # ── 4. 翻译 ──
         timer.start()
@@ -458,8 +718,30 @@ class Pipeline:
             ))
 
         # 原子替换覆盖项 + 显示（线程安全，单次 wx.CallAfter）
-        self._overlay.set_items(overlay_items)
+        # 区域实时翻译模式下跳过（由 _region_rt_loop 统一整合后渲染）
+        if self._region_rt_mode:
+            self._region_rt_pending_items = overlay_items
+        else:
+            self._overlay.set_items(overlay_items)
         cycle_log.overlay_ms = timer.elapsed_ms()
+
+        # 坐标调试日志：覆盖层项位置
+        overlay_item_list = []
+        for i, item in enumerate(overlay_items):
+            overlay_item_list.append({
+                "index": i,
+                "text": item.text,
+                "x": item.x,
+                "y": item.y,
+                "w": item.w,
+                "h": item.h,
+            })
+        if self._coord_logger is not None:
+            self._coord_logger.record(
+                mode="continuous",
+                overlay_items=overlay_item_list,
+                overlay_window_size=(self._overlay._screen_w, self._overlay._screen_h),
+            )
 
         # ── 6. 日志 ─
         cycle_log.total_ms = (
@@ -549,6 +831,26 @@ class Pipeline:
             self._logger.write_cycle(cycle_log)
             return
 
+        # 坐标调试日志：OCR 文本框位置（划屏模式）
+        ocr_box_list = []
+        for i, tb in enumerate(boxes):
+            x, y, w, h = tb.bounding_rect
+            ocr_box_list.append({
+                "index": i,
+                "text": tb.text,
+                "bbox": [x, y, w, h],
+                "points": [(float(p[0]), float(p[1])) for p in tb.points],
+                "det_score": tb.det_score,
+                "rec_score": tb.rec_score,
+            })
+        if self._coord_logger is not None:
+            self._coord_logger.record(
+                mode="region",
+                ocr_boxes=ocr_box_list,
+                frame_size=(orig_w, orig_h),
+                region_offset=(region_left, region_top),
+            )
+
         # ── 2. 翻译 ──
         timer.start()
         texts = [tb.text for tb in boxes]
@@ -623,8 +925,31 @@ class Pipeline:
                 translate_status=status,
             ))
 
-        self._overlay.set_items(overlay_items)
+        # 区域实时翻译模式下跳过（由 _region_rt_loop 统一整合后渲染）
+        if self._region_rt_mode:
+            self._region_rt_pending_items = overlay_items
+        else:
+            self._overlay.set_items(overlay_items)
         cycle_log.overlay_ms = timer.elapsed_ms()
+
+        # 坐标调试日志：覆盖层项位置（划屏模式）
+        overlay_item_list = []
+        for i, item in enumerate(overlay_items):
+            overlay_item_list.append({
+                "index": i,
+                "text": item.text,
+                "x": item.x,
+                "y": item.y,
+                "w": item.w,
+                "h": item.h,
+            })
+        if self._coord_logger is not None:
+            self._coord_logger.record(
+                mode="region",
+                overlay_items=overlay_item_list,
+                region_offset=(region_left, region_top),
+                overlay_window_size=(self._overlay._screen_w, self._overlay._screen_h),
+            )
 
         # ── 4. 日志 ──
         cycle_log.total_ms = (
@@ -699,6 +1024,44 @@ class Pipeline:
         upscaled = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
         print(f"[Pipeline] Upscaled small image {w}x{h} → {new_w}x{new_h}")
         return upscaled, scale
+
+    # ── 摄像头→屏幕坐标缩放（连续模式，分辨率不一致时自动适配）──
+
+    def _apply_camera_screen_scale(self, boxes: list[TextBox]):
+        """将 OCR 坐标从内容分辨率缩放到屏幕分辨率
+
+        内容分辨率优先顺序：
+        1. OBS 输出分辨率（global.ini 中 OutputCX/OutputCY）— 最精确
+        2. 摄像头实际分辨率 — 兜底
+
+        缩放公式：覆盖层坐标 = OCR坐标 × (屏幕分辨率 / 内容分辨率)
+        """
+        if not self._config.pipeline.camera_screen_scale:
+            return
+        # 确定内容分辨率
+        obs_w = self._config.pipeline.obs_output_w
+        obs_h = self._config.pipeline.obs_output_h
+        if obs_w > 0 and obs_h > 0:
+            src_w, src_h = obs_w, obs_h
+            src_label = "OBS output"
+        elif self._camera_w > 0 and self._camera_h > 0:
+            src_w, src_h = self._camera_w, self._camera_h
+            src_label = "camera"
+        else:
+            return
+        scr_w, scr_h = _get_phys_size()
+        if (src_w, src_h) == (scr_w, scr_h):
+            return
+        scale_x = scr_w / src_w
+        scale_y = scr_h / src_h
+        for box in boxes:
+            box.points = [
+                (p[0] * scale_x, p[1] * scale_y) for p in box.points
+            ]
+        print(f"[Pipeline] Coordinate scaling ({src_label}): "
+              f"({src_w}x{src_h}) → ({scr_w}x{scr_h}) "
+              f"scale=({scale_x:.4f}, {scale_y:.4f})")
+        import sys; sys.stdout.flush()
 
     def _merge_adjacent_boxes(self, boxes: list[TextBox]) -> list[TextBox]:
         """

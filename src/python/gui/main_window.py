@@ -14,10 +14,13 @@ import wx
 import wx.adv
 import sys
 import os
+import numpy as np
+import cv2
 from typing import Optional, Callable
 
 from ..config.settings import AppConfig
 from ..logger.cycle_logger import CycleLog
+from ..logger.coordinate_logger import get_screen_info, get_dpi_info
 from ..i18n import tr, get_locale, LocaleManager
 
 
@@ -227,6 +230,101 @@ def _hint_label(parent, text: str) -> wx.StaticText:
 #  MainWindow
 # ═══════════════════════════════════════════════════════════════════
 
+# ═══════════════════════════════════════════════════════════════════════
+# Custom Dialog: 三按钮倒计时选择对话框（摄像头分辨率不一致时使用）
+# ═══════════════════════════════════════════════════════════════════════
+
+class _CameraScaleDialog(wx.Dialog):
+    """三选项倒计时对话框：启用缩放 / 不启用 / 按屏幕分辨率打开摄像头"""
+    ID_YES = wx.ID_HIGHEST + 1
+    ID_NO = wx.ID_HIGHEST + 2
+    ID_SCREEN_RES = wx.ID_HIGHEST + 3
+
+    def __init__(self, parent, content_w: int, content_h: int,
+                 scr_w: int, scr_h: int, timeout: int = 5):
+        title = tr("dlg.camera_scale_title")
+        super().__init__(parent, title=title, size=(480, 260),
+                         style=wx.DEFAULT_DIALOG_STYLE | wx.STAY_ON_TOP)
+
+        self._timeout = timeout
+        self._remaining = timeout
+        self._result = self.ID_SCREEN_RES  # 默认值：超时后自动选择选项3
+        self._timer = wx.Timer(self)
+
+        panel = wx.Panel(self)
+        panel.SetBackgroundColour(WHITE)
+        vsz = wx.BoxSizer(wx.VERTICAL)
+
+        # 提示文本
+        msg = tr("dlg.camera_scale_prompt")
+        st = wx.StaticText(panel, label=msg, size=(420, -1))
+        st.SetForegroundColour(TEXT_MAIN)
+        vsz.Add(st, 0, wx.ALL, 14)
+
+        # 倒计时标签
+        self._countdown_label = wx.StaticText(
+            panel, label=tr("dlg.camera_countdown", s=timeout),
+            size=(420, -1))
+        f = self._countdown_label.GetFont()
+        f.SetWeight(wx.FONTWEIGHT_BOLD)
+        self._countdown_label.SetFont(f)
+        self._countdown_label.SetForegroundColour(PRIMARY)
+        vsz.Add(self._countdown_label, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 14)
+
+        # 按钮行
+        btn_sz = wx.BoxSizer(wx.HORIZONTAL)
+
+        btn1 = wx.Button(panel, label=tr("dlg.camera_scale_yes"), size=(130, 36))
+        btn1.Bind(wx.EVT_BUTTON, lambda e: self._on_click(self.ID_YES))
+        btn_sz.Add(btn1, 0, wx.RIGHT, 8)
+
+        btn2 = wx.Button(panel, label=tr("dlg.camera_scale_no"), size=(130, 36))
+        btn2.Bind(wx.EVT_BUTTON, lambda e: self._on_click(self.ID_NO))
+        btn_sz.Add(btn2, 0, wx.RIGHT, 8)
+
+        # 选项3：按屏幕分辨率打开（默认按钮，聚焦）
+        label3 = tr("dlg.camera_scale_screen_res", w=scr_w, h=scr_h)
+        btn3 = wx.Button(panel, label=label3, size=(180, 36))
+        btn3.SetBackgroundColour(PRIMARY)
+        btn3.SetForegroundColour(WHITE)
+        btn3.SetFocus()
+        btn3.Bind(wx.EVT_BUTTON, lambda e: self._on_click(self.ID_SCREEN_RES))
+        btn_sz.Add(btn3, 0)
+
+        vsz.Add(btn_sz, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 14)
+        panel.SetSizer(vsz)
+        vsz.Fit(panel)
+
+        # 整体布局
+        main_sz = wx.BoxSizer(wx.VERTICAL)
+        main_sz.Add(panel, 1, wx.EXPAND)
+        self.SetSizer(main_sz)
+        self.Center()
+
+        # 启动倒计时
+        self.Bind(wx.EVT_TIMER, self._on_tick, self._timer)
+        self._timer.Start(1000)
+
+    def _on_click(self, result_id: int):
+        self._result = result_id
+        self._timer.Stop()
+        self.EndModal(result_id)
+
+    def _on_tick(self, event):
+        self._remaining -= 1
+        if self._remaining <= 0:
+            self._timer.Stop()
+            self.EndModal(self._result)  # 使用默认值 ID_SCREEN_RES
+            return
+        self._countdown_label.SetLabel(
+            tr("dlg.camera_countdown", s=self._remaining))
+
+    def GetResult(self) -> int:
+        return self._result
+
+
+# ═══════════════════════════════════════════════════════════════════════
+
 class MainWindow(wx.Frame):
     """Modern main control window with tabbed layout."""
 
@@ -250,6 +348,7 @@ class MainWindow(wx.Frame):
         on_hold_hide_release: Optional[Callable[[], None]] = None,
         on_region_start: Optional[Callable[[], None]] = None,
         on_region_done: Optional[Callable[[], None]] = None,
+        on_region_rt: Optional[Callable[[], None]] = None,
     ):
         super().__init__(None, title=tr("app.title"), size=(520, 660))
         self._config = config
@@ -268,13 +367,16 @@ class MainWindow(wx.Frame):
         self._on_hold_hide_release = on_hold_hide_release
         self._on_region_start = on_region_start
         self._on_region_done = on_region_done
+        self._on_region_rt = on_region_rt
 
         # State
         self._single_in_progress = False
         self._region_in_progress = False
         self._pipeline_running = False
+        self._region_rt_running = False
         self._paused = False
         self._hold_hide_active = False      # 按住隐藏按钮状态
+        self._last_camera_index: int = config.capture.camera_index  # 上次选中的摄像头（用于回退）
 
         # Dynamic labels registry (for language switching)
         self._dynamic_labels: list[tuple[wx.Control, str, dict]] = []
@@ -310,7 +412,7 @@ class MainWindow(wx.Frame):
         # Tab labels
         for i, key in enumerate(["tab.control", "tab.ocr", "tab.translator",
                                   "tab.overlay", "tab.capture", "tab.hotkeys",
-                                  "tab.logging", "tab.result"]):
+                                  "tab.logging", "tab.result", "tab.image_preview"]):
             if i < self._notebook.GetPageCount():
                 self._notebook.SetPageText(i, tr(key))
 
@@ -322,6 +424,8 @@ class MainWindow(wx.Frame):
         self._btn_region.SetToolTip(tr("tooltip.region"))
         self._btn_clear.SetLabel(tr("btn.clear_overlay"))
         self._btn_clear.SetToolTip(tr("tooltip.clear_overlay"))
+        self._btn_region_rt.SetLabel(tr("btn.region_rt"))
+        self._btn_region_rt.SetToolTip(tr("tooltip.region_rt"))
         self._btn_hold_hide.SetLabel(
             tr("btn.hold_hide_release") if self._hold_hide_active else tr("btn.hold_hide")
         )
@@ -359,8 +463,31 @@ class MainWindow(wx.Frame):
         self._console_log_hint_label.SetLabel(tr("label.console_log_hint"))
         self._btn_open_log_folder.SetLabel(tr("btn.open_log_folder"))
 
+        # Camera scan UI (if already built)
+        if hasattr(self, '_btn_scan'):
+            self._btn_scan.SetLabel(tr("btn.scan_cameras"))
+        if hasattr(self, '_cam_label'):
+            self._cam_label.SetLabel(tr("field.select_camera"))
+        if hasattr(self, '_cam_combo'):
+            current = self._cam_combo.GetValue()
+            # 如果下拉框当前显示 "未发现摄像头"（可能中英文），刷新文本
+            from ..i18n.strings import STRINGS as _STRINGS
+            _none_en = _STRINGS["camera.none_found"]["en"]
+            _none_zh = _STRINGS["camera.none_found"]["zh"]
+            if current in (_none_en, _none_zh) or (hasattr(self, '_scanned_cameras') and not self._scanned_cameras):
+                self._cam_combo.SetItems([tr("camera.none_found")])
+                self._cam_combo.SetValue(tr("camera.none_found"))
+            elif hasattr(self, '_scanned_cameras') and self._scanned_cameras:
+                names = [d["name"] for d in self._scanned_cameras]
+                if current in names:
+                    self._cam_combo.SetItems(names)
+                    self._cam_combo.SetValue(current)
+
         # Hotkey hint
         self._refresh_hotkey_label()
+
+        # Image preview labels
+        self._refresh_image_preview_labels()
 
         # Status bar — 保留流水线运行状态
         if self._pipeline_running:
@@ -386,6 +513,24 @@ class MainWindow(wx.Frame):
             self._btn_upscale.SetLabel(tr("upscale.on"))
         else:
             self._btn_upscale.SetLabel(tr("upscale.off"))
+
+    def is_camera_configured(self) -> bool:
+        """检查是否有可用的摄像头配置（用于拦截实时翻译启动）
+
+        返回 True 需满足：用户已扫描到摄像头（_scanned_cameras 非空），
+        表明用户进行过摄像头配置。
+        """
+        # 必须有扫描到摄像头才视为已配置
+        if getattr(self, '_scanned_cameras', None):
+            return True
+        # 兼容旧版 config（用户手动打开过摄像头且 camera_index >= 0）
+        try:
+            idx = int(self._cam_index_input.GetValue())
+            if idx >= 0:
+                return True
+        except (ValueError, AttributeError):
+            pass
+        return False
 
     # ── UI Construction ────────────────────────────────────────────
 
@@ -442,6 +587,7 @@ class MainWindow(wx.Frame):
         self._build_hotkeys_tab(cfg)
         self._build_logging_tab(cfg)
         self._build_result_tab()
+        self._build_image_preview_tab()
 
         main_vbox.Add(self._notebook, 1, wx.EXPAND | wx.ALL, 0)
 
@@ -533,6 +679,24 @@ class MainWindow(wx.Frame):
         rc_card.SetSizer(wx.BoxSizer(wx.VERTICAL))
         rc_card.GetSizer().Add(rc_btn_sz, 0, wx.ALL, 12)
         sz.Add(rc_card, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, outer_pad)
+        sz.AddSpacer(8)
+
+        # ── Region Real-Time Card ──
+        rt_card = wx.Panel(page)
+        rt_card.SetBackgroundColour(WHITE)
+        rt_sz = wx.BoxSizer(wx.HORIZONTAL)
+        self._btn_region_rt = _make_btn(
+            rt_card, tr("btn.region_rt"), PRIMARY, (276, 38)
+        )
+        self._btn_region_rt.SetToolTip(tr("tooltip.region_rt"))
+        self._btn_region_rt.Bind(
+            wx.EVT_BUTTON,
+            lambda e: self._on_region_rt() if self._on_region_rt else None,
+        )
+        rt_sz.Add(self._btn_region_rt, 0)
+        rt_card.SetSizer(wx.BoxSizer(wx.VERTICAL))
+        rt_card.GetSizer().Add(rt_sz, 0, wx.ALL, 12)
+        sz.Add(rt_card, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, outer_pad)
         sz.AddSpacer(8)
 
         # ── Quick Toggles Card ──
@@ -802,17 +966,53 @@ class MainWindow(wx.Frame):
         card.SetBackgroundColour(WHITE)
         cs = wx.BoxSizer(wx.VERTICAL)
 
+        # Row 1: Backend | FPS
         row1 = wx.BoxSizer(wx.HORIZONTAL)
         self._backend_input, _backend_lbl, bes = _make_labeled_input(card, tr("field.backend"), cfg.capture.backend, size=(90, -1))
         self._dynamic_labels.append((_backend_lbl, "field.backend", {}))
         row1.Add(bes, 0, wx.RIGHT, 16)
-        self._cam_index_input, _cam_index_lbl, cis = _make_int_input(card, tr("field.camera_index"), cfg.capture.camera_index)
-        self._dynamic_labels.append((_cam_index_lbl, "field.camera_index", {}))
-        row1.Add(cis, 0, wx.RIGHT, 16)
         self._fps_input, _fps_lbl, fps = _make_int_input(card, tr("field.fps"), cfg.capture.fps)
         self._dynamic_labels.append((_fps_lbl, "field.fps", {}))
         row1.Add(fps, 0)
         cs.Add(row1, 0, wx.ALL, 10)
+
+        # Separator
+        cs.Add(wx.StaticLine(card), 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 10)
+
+        # Row 2: Scan button
+        row2 = wx.BoxSizer(wx.HORIZONTAL)
+        self._btn_scan = _make_btn(card, tr("btn.scan_cameras"), PRIMARY, (130, 32))
+        self._btn_scan.Bind(wx.EVT_BUTTON, self._on_scan_cameras)
+        row2.Add(self._btn_scan, 0, wx.RIGHT, 10)
+        self._scan_result_label = _hint_label(card, "")
+        row2.Add(self._scan_result_label, 1, wx.ALIGN_CENTER_VERTICAL)
+        cs.Add(row2, 0, wx.ALL, 10)
+
+        # Row 3: Camera combo + index (manual fallback)
+        row3 = wx.BoxSizer(wx.HORIZONTAL)
+        self._cam_label = wx.StaticText(card, label=tr("field.select_camera"))
+        self._cam_label.SetForegroundColour(TEXT_MAIN)
+        row3.Add(self._cam_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+        self._cam_combo = wx.ComboBox(
+            card, value="", size=(180, -1),
+            choices=[tr("camera.none_found")],
+            style=wx.CB_DROPDOWN | wx.CB_READONLY,
+        )
+        self._cam_combo.Bind(wx.EVT_COMBOBOX, self._on_camera_selected)
+        row3.Add(self._cam_combo, 0, wx.RIGHT, 16)
+        self._cam_index_input, _cam_index_lbl, cis = _make_int_input(card, tr("field.camera_index"), cfg.capture.camera_index)
+        self._dynamic_labels.append((_cam_index_lbl, "field.camera_index", {}))
+        row3.Add(cis, 0)
+        cs.Add(row3, 0, wx.ALL, 10)
+
+        # Row 4: Camera device info label (resolution, FPS)
+        self._camera_info_label = _hint_label(card, "")
+        cs.Add(self._camera_info_label, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 2)
+
+        # Row 5: Actual opened resolution info (updated when pipeline starts)
+        self._camera_actual_label = _hint_label(card, "")
+        self._camera_actual_label.SetForegroundColour(SUCCESS)
+        cs.Add(self._camera_actual_label, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
         card.SetSizer(cs)
         sz.Add(card, 0, wx.EXPAND | wx.ALL, outer_pad)
@@ -848,7 +1048,7 @@ class MainWindow(wx.Frame):
         hk_row.Add(hqs, 0)
         cs.Add(hk_row, 0, wx.ALL, 10)
 
-        # Row 2: Region Translate, Clear Overlay
+        # Row 2: Region Translate, Region RT, Clear Overlay
         hk_row2 = wx.BoxSizer(wx.HORIZONTAL)
         self._hotkey_region_input, _hotkey_region_lbl, hrs = _make_labeled_input(card, tr("field.hotkey_region"),
                                                               cfg.gui.hotkey_region_translate, size=(70, -1))
@@ -859,6 +1059,14 @@ class MainWindow(wx.Frame):
         self._dynamic_labels.append((_hotkey_clear_lbl, "field.hotkey_clear", {}))
         hk_row2.Add(hcs, 0)
         cs.Add(hk_row2, 0, wx.ALL, 10)
+
+        # Row 2b: Region RT
+        hk_row2b = wx.BoxSizer(wx.HORIZONTAL)
+        self._hotkey_region_rt_input, _hotkey_region_rt_lbl, hrtrs = _make_labeled_input(card, tr("field.hotkey_region_rt"),
+                                                              cfg.gui.hotkey_region_rt, size=(70, -1))
+        self._dynamic_labels.append((_hotkey_region_rt_lbl, "field.hotkey_region_rt", {}))
+        hk_row2b.Add(hrtrs, 0)
+        cs.Add(hk_row2b, 0, wx.ALL, 10)
 
         # Row 3: Hold Hide hotkey
         hk_row3 = wx.BoxSizer(wx.HORIZONTAL)
@@ -947,7 +1155,7 @@ class MainWindow(wx.Frame):
 
     def _build_result_tab(self):
         page = wx.Panel(self._notebook)
-        page.SetBackgroundColour(BG_DARK)
+        page.SetBackgroundColour(WHITE)
         self._notebook.AddPage(page, tr("tab.result"))
 
         sz = wx.BoxSizer(wx.VERTICAL)
@@ -956,13 +1164,181 @@ class MainWindow(wx.Frame):
             page,
             style=wx.TE_MULTILINE | wx.TE_READONLY | wx.HSCROLL | wx.TE_RICH2 | wx.BORDER_NONE,
         )
-        self._result_text.SetBackgroundColour(BG_DARK)
-        self._result_text.SetForegroundColour(TEXT_DARK)
+        self._result_text.SetBackgroundColour(WHITE)
+        self._result_text.SetForegroundColour(TEXT_MAIN)
         self._result_text.SetFont(wx.Font(10, wx.FONTFAMILY_TELETYPE,
                                            wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
         sz.Add(self._result_text, 1, wx.EXPAND | wx.ALL, 4)
 
         page.SetSizer(sz)
+
+    # ── Tab: Image Preview ───────────────────────────────────────
+
+    def _build_image_preview_tab(self):
+        """Build the Image Preview tab showing input images from all 3 capture modes."""
+        page = wx.Panel(self._notebook)
+        page.SetBackgroundColour(BG_PAGE)
+        self._notebook.AddPage(page, tr("tab.image_preview"))
+
+        # Scrolled window to handle tall image stacks
+        scrolled = wx.ScrolledWindow(page)
+        scrolled.SetBackgroundColour(BG_PAGE)
+        scrolled.SetScrollRate(0, 20)
+
+        sz = wx.BoxSizer(wx.VERTICAL)
+
+        # Store original BGR frames for re-scaling on resize
+        self._preview_images: dict[str, Optional[np.ndarray]] = {
+            "single": None,
+            "region": None,
+            "region_rt": None,
+            "continuous": None,
+        }
+        self._preview_max_width = 480
+
+        # Map source keys to their bitmap controls
+        self._preview_ctrl_map: dict[str, wx.StaticBitmap] = {}
+
+        # Build three sections: Single, Region, Continuous
+        sections = [
+            ("single", "image_preview.single", "_preview_hint_single", "_preview_bmp_single"),
+            ("region", "image_preview.region", "_preview_hint_region", "_preview_bmp_region"),
+            ("region_rt", "image_preview.region_rt", "_preview_hint_region_rt", "_preview_bmp_region_rt"),
+            ("continuous", "image_preview.continuous", "_preview_hint_continuous", "_preview_bmp_continuous"),
+        ]
+
+        for i, (src_key, label_key, hint_attr, bmp_attr) in enumerate(sections):
+            if i > 0:
+                sz.Add(wx.StaticLine(scrolled, size=(-1, 1)), 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 12)
+
+            # Section label
+            label = wx.StaticText(scrolled, label=tr(label_key))
+            f = label.GetFont()
+            f.SetWeight(wx.FONTWEIGHT_BOLD)
+            label.SetFont(f)
+            label.SetForegroundColour(TEXT_MAIN)
+            sz.Add(label, 0, wx.ALL, 8)
+            setattr(self, f"_preview_label_{bmp_attr}", label)
+
+            # Hint text (shown when no image)
+            hint = _hint_label(scrolled, tr("image_preview.no_image"))
+            sz.Add(hint, 0, wx.LEFT, 16)
+            setattr(self, hint_attr, hint)
+
+            # Bitmap placeholder (hidden until first image arrives)
+            bmp_ctrl = wx.StaticBitmap(scrolled, bitmap=wx.Bitmap(1, 1))
+            bmp_ctrl.Hide()
+            sz.Add(bmp_ctrl, 0, wx.CENTER | wx.ALL, 2)
+            setattr(self, bmp_attr, bmp_ctrl)
+            self._preview_ctrl_map[src_key] = bmp_ctrl
+
+        scrolled.SetSizer(sz)
+        sz.Fit(scrolled)
+
+        # Page layout
+        page_sz = wx.BoxSizer(wx.VERTICAL)
+        page_sz.Add(scrolled, 1, wx.EXPAND)
+        page.SetSizer(page_sz)
+
+        # Resize handler to rescale images
+        page.Bind(wx.EVT_SIZE, self._on_preview_page_resize)
+
+    def _on_preview_page_resize(self, event):
+        """Re-scale images when the tab page width changes."""
+        page = event.GetEventObject()
+        w = page.GetClientSize().GetWidth()
+        new_max = max(100, w - 24)
+        if new_max != self._preview_max_width:
+            self._preview_max_width = new_max
+            self._render_all_previews()
+        event.Skip()
+
+    def _refresh_image_preview_labels(self):
+        """Refresh image preview section labels on language change."""
+        if not hasattr(self, '_preview_label__preview_bmp_single'):
+            return
+
+        self._preview_label__preview_bmp_single.SetLabel(tr("image_preview.single"))
+        self._preview_label__preview_bmp_region.SetLabel(tr("image_preview.region"))
+        self._preview_label__preview_bmp_continuous.SetLabel(tr("image_preview.continuous"))
+        getattr(self, '_preview_hint_single').SetLabel(tr("image_preview.no_image"))
+        getattr(self, '_preview_hint_region').SetLabel(tr("image_preview.no_image"))
+        getattr(self, '_preview_hint_continuous').SetLabel(tr("image_preview.no_image"))
+
+    # ── Image Preview: Public API (thread-safe) ──────────────────
+
+    def update_image_preview(self, source: str, bgr_frame: Optional[np.ndarray]):
+        """Thread-safe update of a preview image.
+
+        Called from pipeline background threads.
+        Defers to main thread via wx.CallAfter.
+
+        Args:
+            source: One of "single", "region", "continuous".
+            bgr_frame: BGR numpy array (HxWx3, uint8), or None to clear.
+        """
+        wx.CallAfter(self._store_and_show_preview, source, bgr_frame)
+
+    def _store_and_show_preview(self, source: str, bgr_frame: Optional[np.ndarray]):
+        """(Main thread) Store frame and update the display."""
+        if not hasattr(self, '_preview_images'):
+            return
+        self._preview_images[source] = bgr_frame
+        self._render_preview(source)
+
+    def _render_preview(self, source: str):
+        """(Main thread) Convert stored BGR to scaled wx.Bitmap and display."""
+        if not hasattr(self, '_preview_images'):
+            return
+
+        bgr = self._preview_images[source]
+        bmp_ctrl = self._preview_ctrl_map[source]
+        hint_attr_map = {
+            "single": "_preview_hint_single",
+            "region": "_preview_hint_region",
+            "region_rt": "_preview_hint_region_rt",
+            "continuous": "_preview_hint_continuous",
+        }
+        hint_attr = hint_attr_map[source]
+
+        if bgr is None:
+            getattr(self, hint_attr).Show()
+            bmp_ctrl.Hide()
+            bmp_ctrl.GetParent().Layout()
+            return
+
+        # Hide hint, show bitmap
+        getattr(self, hint_attr).Hide()
+        bmp_ctrl.Show()
+
+        h, w = bgr.shape[:2]
+        max_w = self._preview_max_width
+
+        # BGR -> RGB for wx.Bitmap
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+        # Scale to fit width while preserving aspect ratio
+        if w > max_w:
+            scale = max_w / w
+            new_w = max_w
+            new_h = int(h * scale)
+            rgb = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        else:
+            new_w, new_h = w, h
+
+        # Create wx.Bitmap from RGB bytes
+        bmp = wx.Bitmap.FromBuffer(new_w, new_h, rgb.tobytes())
+        bmp_ctrl.SetBitmap(bmp)
+
+        # Trigger re-layout
+        bmp_ctrl.GetParent().Layout()
+
+    def _render_all_previews(self):
+        """(Main thread) Re-render all 3 previews (used on resize)."""
+        if not hasattr(self, '_preview_images'):
+            return
+        for src in ("single", "region", "continuous"):
+            self._render_preview(src)
 
     # ── Status Bar ─────────────────────────────────────────────────
 
@@ -994,6 +1370,7 @@ class MainWindow(wx.Frame):
         return tr("hotkey.label",
                   single=cfg.hotkey_single_translate,
                   region=cfg.hotkey_region_translate,
+                  region_rt=cfg.hotkey_region_rt,
                   clear=cfg.hotkey_clear_overlay,
                   pause=cfg.hotkey_pause,
                   holdhide=cfg.hotkey_hold_hide,
@@ -1019,6 +1396,8 @@ class MainWindow(wx.Frame):
                  lambda: wx.CallAfter(self._on_single) if self._on_single else None),
                 (cfg.hotkey_region_translate,
                  lambda: wx.CallAfter(self._on_region) if self._on_region else None),
+                (cfg.hotkey_region_rt,
+                 lambda: wx.CallAfter(self._on_region_rt) if self._on_region_rt else None),
                 (cfg.hotkey_clear_overlay,
                  lambda: wx.CallAfter(self._on_clear) if self._on_clear else None),
             ]:
@@ -1057,14 +1436,15 @@ class MainWindow(wx.Frame):
         new_pause = self._hotkey_pause_input.GetValue().strip()
         new_quit = self._hotkey_quit_input.GetValue().strip()
         new_region = self._hotkey_region_input.GetValue().strip()
+        new_region_rt = self._hotkey_region_rt_input.GetValue().strip()
         new_clear = self._hotkey_clear_input.GetValue().strip()
         new_hold_hide = self._hotkey_hold_hide_input.GetValue().strip()
 
-        if not all([new_single, new_pause, new_quit, new_region, new_clear, new_hold_hide]):
+        if not all([new_single, new_pause, new_quit, new_region, new_region_rt, new_clear, new_hold_hide]):
             wx.MessageBox(tr("dlg.hotkey_empty"), tr("dlg.hotkey_invalid_title"),
                           wx.OK | wx.ICON_WARNING)
             return
-        if len({new_single, new_pause, new_quit, new_region, new_clear, new_hold_hide}) < 6:
+        if len({new_single, new_pause, new_quit, new_region, new_region_rt, new_clear, new_hold_hide}) < 7:
             wx.MessageBox(tr("dlg.hotkey_duplicate"), tr("dlg.hotkey_invalid_title"),
                           wx.OK | wx.ICON_WARNING)
             return
@@ -1074,6 +1454,7 @@ class MainWindow(wx.Frame):
         cfg.hotkey_pause = new_pause
         cfg.hotkey_quit = new_quit
         cfg.hotkey_region_translate = new_region
+        cfg.hotkey_region_rt = new_region_rt
         cfg.hotkey_clear_overlay = new_clear
         cfg.hotkey_hold_hide = new_hold_hide
 
@@ -1081,7 +1462,8 @@ class MainWindow(wx.Frame):
         self._register_hotkeys()
         self._refresh_hotkey_label()
         print(f"[GUI] Hotkeys applied: single={new_single}, pause={new_pause}, "
-              f"quit={new_quit}, region={new_region}, clear={new_clear}, hold_hide={new_hold_hide}")
+              f"quit={new_quit}, region={new_region}, region_rt={new_region_rt}, "
+              f"clear={new_clear}, hold_hide={new_hold_hide}")
 
     # ── URL Test ───────────────────────────────────────────────────
 
@@ -1181,6 +1563,25 @@ class MainWindow(wx.Frame):
                     disp = tr("status.region_selecting")
                 else:
                     disp = status
+            elif status.startswith("Region RT:"):
+                if status == "Region RT: initializing...":
+                    disp = tr("status.region_rt_init")
+                elif status == "Region RT: running":
+                    disp = tr("status.region_rt_running")
+                elif status == "Region RT: paused":
+                    disp = tr("status.region_rt_paused")
+                elif status == "Region RT: stopped":
+                    disp = tr("status.region_rt_stopped")
+                    self._region_rt_running = False
+                elif status.startswith("Region RT: error:"):
+                    error = status[len("Region RT: error:"):].strip()
+                    disp = tr("status.region_rt_error", error=error)
+                    self._region_rt_running = False
+                elif status == "Region RT: init failed":
+                    disp = tr("status.region_rt_init_failed")
+                    self._region_rt_running = False
+                else:
+                    disp = status
             elif status == "Overlay cleared":
                 disp = tr("status.overlay_cleared")
             elif status.startswith("Error:"):
@@ -1210,8 +1611,31 @@ class MainWindow(wx.Frame):
                 else:
                     self._status_dot.SetState("stopped")
 
+            # 区域实时翻译状态更新
+            if status in ("Region RT: running", "Region RT: paused"):
+                self._region_rt_running = True
+                self._btn_start.Enable(False)
+                self._btn_pause.Enable(True)
+                self._btn_stop.Enable(True)
+                self._btn_region_rt.Enable(True)
+                if status == "Region RT: paused":
+                    self._btn_pause.SetLabel(tr("btn.resume"))
+                    self._status_dot.SetState("paused")
+                else:
+                    self._btn_pause.SetLabel(tr("btn.pause"))
+                    self._status_dot.SetState("running")
+
+            if status == "Region RT: stopped":
+                self._btn_start.Enable(True)
+                self._btn_pause.Enable(False)
+                self._btn_stop.Enable(False)
+                self._btn_region_rt.Enable(True)
+                self._status_dot.SetState("stopped")
+
             self._btn_single.Enable(not self._single_in_progress)
             self._btn_region.Enable(not self._region_in_progress)
+            # 区域实时翻译按钮：全屏流水线运行时禁用
+            self._btn_region_rt.Enable(not self._pipeline_running)
         wx.CallAfter(_update)
 
     def update_ocr_result(self, cycle_id: int, boxes: list,
@@ -1252,6 +1676,20 @@ class MainWindow(wx.Frame):
                 self._result_text.ShowPosition(self._result_text.GetLastPosition())
             finally:
                 self._result_text.Thaw()
+        wx.CallAfter(_update)
+
+    # ── 摄像头实际分辨率显示 ─────────────────────────────────────────
+
+    def update_actual_camera_resolution(self, actual_w: int, actual_h: int):
+        """更新 GUI 显示摄像头打开后的实际分辨率（传 0,0 清除显示）"""
+        def _update():
+            if actual_w > 0 and actual_h > 0:
+                label = f">> Opened at: {actual_w}x{actual_h}"
+                print(f"[GUI] Camera actual resolution: {actual_w}x{actual_h}")
+            else:
+                label = ""
+            if hasattr(self, '_camera_actual_label'):
+                self._camera_actual_label.SetLabel(label)
         wx.CallAfter(_update)
 
     def update_cycle_info(self, cycle: CycleLog):
@@ -1414,18 +1852,168 @@ class MainWindow(wx.Frame):
                 wx.OK | wx.ICON_ERROR,
             )
 
+    # ── 摄像头扫描 ───────────────────────────────────────────
 
-# ═══════════════════════════════════════════════════════════════════
-#  Status Dot widget
-# ═══════════════════════════════════════════════════════════════════
+    def _on_scan_cameras(self, event):
+        """扫描系统上的可用摄像头设备"""
+        from ..capture.capture import list_camera_devices
+
+        self._btn_scan.Enable(False)
+        self._btn_scan.SetLabel(tr("btn.scanning"))
+        self._scan_result_label.SetLabel("")
+
+        def scan_task():
+            try:
+                devices = list_camera_devices(max_index=10)
+                wx.CallAfter(self._on_scan_complete, devices)
+            except Exception as e:
+                wx.CallAfter(self._on_scan_failed, e)
+
+        import threading
+        threading.Thread(target=scan_task, daemon=True).start()
+
+    def _on_scan_complete(self, devices: list[dict]):
+        """扫描完成"""
+        self._btn_scan.Enable(True)
+        self._btn_scan.SetLabel(tr("btn.scan_cameras"))
+
+        if not devices:
+            self._cam_combo.SetItems([tr("camera.none_found")])
+            self._cam_combo.SetValue("")
+            self._scan_result_label.SetLabel(tr("camera.none_found"))
+            return
+
+        # 填充下拉框
+        names = [d["name"] for d in devices]
+        self._cam_combo.SetItems(names)
+
+        # 尝试选中当前配置的 camera_index
+        current_idx = self._config.capture.camera_index
+        selected = -1
+        for i, d in enumerate(devices):
+            if d["index"] == current_idx:
+                selected = i
+                break
+        if selected >= 0:
+            self._cam_combo.SetSelection(selected)
+        else:
+            # 默认选中第一个
+            self._cam_combo.SetSelection(0)
+            self._cam_index_input.SetValue(str(devices[0]["index"]))
+            self._config.capture.camera_index = devices[0]["index"]
+
+        self._scan_result_label.SetLabel(
+            tr("camera.scan_result", count=len(devices))
+        )
+
+        # 保存设备列表供后续使用
+        self._scanned_cameras = devices
+
+    def _on_scan_failed(self, error: Exception):
+        """扫描失败"""
+        self._btn_scan.Enable(True)
+        self._btn_scan.SetLabel(tr("btn.scan_cameras"))
+        self._scan_result_label.SetLabel(
+            tr("camera.scan_failed", error=str(error))
+        )
+
+    def _on_camera_selected(self, event):
+        """用户从下拉框选择了摄像头 — 显示分辨率、FPS、分辨率不一致警告"""
+        if not hasattr(self, '_scanned_cameras') or not self._scanned_cameras:
+            return
+        sel = self._cam_combo.GetSelection()
+        if 0 <= sel < len(self._scanned_cameras):
+            dev = self._scanned_cameras[sel]
+            idx = dev["index"]
+            cam_w = dev.get("width", 0)
+            cam_h = dev.get("height", 0)
+
+            from src.python.capture.screenshot import get_screen_size, get_obs_output_resolution
+            scr_w, scr_h = get_screen_size()
+
+            # 检查 OBS 输出分辨率（如果存在，用它替代摄像头分辨率作为实际内容分辨率）
+            obs_res = get_obs_output_resolution()
+            obs_w, obs_h = (obs_res[0], obs_res[1]) if obs_res else (0, 0)
+            if obs_w > 0 and obs_h > 0:
+                # 记录 OBS 输出分辨率到配置（供 pipeline 缩放用）
+                self._config.pipeline.obs_output_w = obs_w
+                self._config.pipeline.obs_output_h = obs_h
+            else:
+                self._config.pipeline.obs_output_w = 0
+                self._config.pipeline.obs_output_h = 0
+
+            # 确定实际内容分辨率：优先用 OBS 输出分辨率，否则用摄像头报告的分辨率
+            if obs_w > 0 and obs_h > 0:
+                content_w, content_h = obs_w, obs_h
+            else:
+                content_w, content_h = cam_w, cam_h
+
+            # 检查实际内容分辨率与屏幕分辨率是否一致
+            mismatch = (content_w > 0 and content_h > 0
+                        and (content_w, content_h) != (scr_w, scr_h))
+            if mismatch:
+                # 分辨率不一致 → 弹出警告
+                msg = tr("dlg.camera_resolution_mismatch",
+                         cam_w=content_w, cam_h=content_h,
+                         scr_w=scr_w, scr_h=scr_h)
+                title = tr("dlg.camera_resolution_title")
+                dlg = wx.MessageDialog(self, msg, title,
+                                       style=wx.YES_NO | wx.ICON_WARNING | wx.NO_DEFAULT)
+                result = dlg.ShowModal()
+                dlg.Destroy()
+                if result == wx.ID_NO:
+                    print(f"[GUI] Camera {idx} rejected due to resolution mismatch")
+                    if hasattr(self, '_last_camera_index'):
+                        self._config.capture.camera_index = self._last_camera_index
+                        self._cam_index_input.SetValue(str(self._last_camera_index))
+                    return
+                # 用户确认继续 → 三选项对话框（带倒计时，默认选项3）
+                scale_dlg = _CameraScaleDialog(self, content_w, content_h,
+                                               scr_w, scr_h, timeout=5)
+                scale_dlg.ShowModal()
+                scale_result = scale_dlg.GetResult()
+                scale_dlg.Destroy()
+
+                if scale_result == _CameraScaleDialog.ID_YES:
+                    self._config.pipeline.camera_screen_scale = True
+                    print(f"[GUI] Camera content mismatch: scaling ENABLED "
+                          f"source={content_w}x{content_h} screen={scr_w}x{scr_h}")
+                elif scale_result == _CameraScaleDialog.ID_NO:
+                    self._config.pipeline.camera_screen_scale = False
+                    print(f"[GUI] Camera content mismatch: scaling DISABLED")
+                elif scale_result == _CameraScaleDialog.ID_SCREEN_RES:
+                    self._config.pipeline.camera_screen_scale = False
+                    self._config.pipeline.prefer_screen_resolution = True
+                    print(f"[GUI] Camera content mismatch: will open at "
+                          f"screen resolution {scr_w}x{scr_h}")
+
+            # 保存当前摄像头索引（用于回退）
+            self._last_camera_index = idx
+            self._cam_index_input.SetValue(str(idx))
+            self._config.capture.camera_index = idx
+
+            # 显示摄像头详细信息
+            w = cam_w
+            h = cam_h
+            fps = dev.get("fps", 0.0)
+            info_parts = [f"Camera #{idx}"]
+            if w > 0 and h > 0:
+                info_parts.append(f"{w}x{h}")
+            if fps > 0:
+                info_parts.append(f"{fps:.0f} fps")
+            info_str = "  |  ".join(info_parts)
+            print(f"[GUI] Camera selected: {info_str}")
+            self._camera_info_label.SetLabel(info_str)
 
 class _StatusDot(wx.Panel):
     """Small colored circle indicating pipeline status."""
 
     def __init__(self, parent, radius=8):
-        size = radius * 2 + 4
+        pad = 2
+        size = radius * 2 + pad * 2
+        r = radius
         super().__init__(parent, size=(size, size))
-        self._radius = radius
+        self._radius = r
         self._state = "stopped"  # stopped | running | paused
         self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
         self.Bind(wx.EVT_PAINT, self._on_paint)

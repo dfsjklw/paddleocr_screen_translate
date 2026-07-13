@@ -57,7 +57,7 @@ class OcrConfig:
 @dataclass
 class CaptureConfig:
     backend: str = "directshow"
-    camera_index: int = 0
+    camera_index: int = -1
     fps: int = 30
     monitor: int = 1          # screen后端: 显示器索引 (1=主显示器)
     region: list | None = None  # screen后端: [x, y, w, h] 或 null=全屏
@@ -80,6 +80,10 @@ class PipelineConfig:
     cycle_interval: float = 5.0
     downscale_max_size: int = 0     # OCR前将长边>此值的图像等比缩至此值; 0=不缩放（默认关闭）
     upscale_small_image: bool = True  # 小图预处理: <300px时放大3x; 默认开启
+    camera_screen_scale: bool = False  # 自动缩放摄像头OCR坐标到屏幕坐标（分辨率不一致时启用）
+    prefer_screen_resolution: bool = False  # 优先尝试以屏幕分辨率打开摄像头
+    obs_output_w: int = 0  # OBS 输出分辨率宽（来自 global.ini），用于精确坐标缩放
+    obs_output_h: int = 0  # OBS 输出分辨率高
 
 
 @dataclass
@@ -89,6 +93,7 @@ class GuiConfig:
     hotkey_quit: str = "F10"
     hotkey_single_translate: str = "F8"
     hotkey_region_translate: str = "F7"
+    hotkey_region_rt: str = "F4"
     hotkey_clear_overlay: str = "F6"
     hotkey_hold_hide: str = "F5"
 

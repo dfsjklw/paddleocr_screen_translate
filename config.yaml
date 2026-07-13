@@ -4,8 +4,8 @@
 capture:
   # 采集后端: directshow (OBS虚拟摄像头/普通摄像头)
   backend: "directshow"
-  # 摄像头设备索引 (DirectShow模式)
-  camera_index: 0
+  # 摄像头设备索引 (DirectShow模式)，-1 = 未选择
+  camera_index: -1
   # 采集帧率
   fps: 10
 
@@ -96,6 +96,8 @@ gui:
   hotkey_single_translate: "F8"
   # 划屏翻译快捷键
   hotkey_region_translate: "F7"
+  # 区域实时翻译快捷键
+  hotkey_region_rt: "F4"
   # 清除覆盖层快捷键
   hotkey_clear_overlay: "F6"
   # 按住隐藏覆盖层快捷键（按下时隐藏，松开后恢复）
@@ -103,15 +105,15 @@ gui:
 
 logging:
   # 是否启用日志
-  enabled: false
+  enabled: true
   # 日志文件路径 (JSONL格式)
   path: "./logs/cycles.jsonl"
   # 是否记录耗时
-  include_timing: false
+  include_timing: true
 
 console_logging:
   # 是否启用控制台日志捕获（打包 EXE 时将 print/报错写入本地文件）
-  enabled: false
+  enabled: true
   # 日志目录
   log_dir: "./logs"
   # 旧日志保留天数

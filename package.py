@@ -31,6 +31,12 @@ TEMP_DIR = ROOT_DIR / "dist_temp"
 
 def find_pyinstaller() -> str:
     """查找 pyinstaller 可执行文件路径"""
+    # 优先检查 Scripts 子目录
+    scripts_dir = Path(sys.executable).parent / "Scripts"
+    pip_installed = scripts_dir / "pyinstaller.exe"
+    if pip_installed.exists():
+        return str(pip_installed)
+    # 回退到 Python 根目录
     scripts_dir = Path(sys.executable).parent
     pip_installed = scripts_dir / "pyinstaller.exe"
     if pip_installed.exists():
@@ -92,6 +98,9 @@ def build_exe():
         "--clean",
         "--name", "ScreenTranslate",
         "--noconsole",
+        # 嵌入 DPI-aware manifest：在进程创建时即声明 PerMonitorV2，
+        # 比运行时 ctypes 设置更可靠，避免整窗被 OS 拉伸模糊。
+        "--manifest", str(ROOT_DIR / "screen_translate.manifest"),
         "--onedir",
         f"--distpath={TEMP_DIR}",
         f"--workpath={ROOT_DIR / 'build'}",

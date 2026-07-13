@@ -389,8 +389,8 @@ STRINGS: dict[str, dict[str, str]] = {
 
     # ── 快捷键提示 ──
     "hotkey.label": {
-        "en": "Hotkeys: {single}=Single, {region}=Region, {clear}=Clear, {pause}=Pause, {holdhide}=Hide, {quit}=Quit",
-        "zh": "快捷键: {single}=单次, {region}=划屏, {clear}=清除, {pause}=暂停, {holdhide}=按住隐藏, {quit}=退出",
+        "en": "Hotkeys: {single}=Single, {region}=Region, {region_rt}=RegionRT, {clear}=Clear, {pause}=Pause, {holdhide}=Hide, {quit}=Quit",
+        "zh": "快捷键: {single}=单次, {region}=划屏, {region_rt}=区域实时, {clear}=清除, {pause}=暂停, {holdhide}=按住隐藏, {quit}=退出",
     },
 
     # ── 对话框消息 ──
@@ -494,6 +494,32 @@ STRINGS: dict[str, dict[str, str]] = {
         "en": "📊  Results",
         "zh": "📊  结果",
     },
+    "tab.image_preview": {
+        "en": "📷  Image Preview",
+        "zh": "📷  输入图像",
+    },
+
+    # ── 图片预览区域标签 ──
+    "image_preview.single": {
+        "en": "Single Capture",
+        "zh": "单次截图",
+    },
+    "image_preview.region": {
+        "en": "Region Capture",
+        "zh": "划屏截图",
+    },
+    "image_preview.region_rt": {
+        "en": "Region Real-Time Capture",
+        "zh": "区域实时截图",
+    },
+    "image_preview.continuous": {
+        "en": "Continuous Capture",
+        "zh": "连续采集",
+    },
+    "image_preview.no_image": {
+        "en": "(No image captured yet)",
+        "zh": "(暂无图像)",
+    },
 
     # ── 结果区域占位 ──
     "result.cycle_header": {
@@ -523,6 +549,48 @@ STRINGS: dict[str, dict[str, str]] = {
     "region.dimensions": {
         "en": "{w} x {h}",
         "zh": "{w} x {h}",
+    },
+
+    # ── 区域实时翻译 ──
+    "btn.region_rt": {
+        "en": "Region Real-Time",
+        "zh": "区域实时翻译",
+    },
+    "tooltip.region_rt": {
+        "en": "Select a region for continuous real-time translation\nClick again to re-select region",
+        "zh": "选择区域进行连续实时翻译\n再次点击可重新选择区域",
+    },
+    "status.region_rt_init": {
+        "en": "Region RT: initializing...",
+        "zh": "区域实时: 初始化中…",
+    },
+    "status.region_rt_running": {
+        "en": "Region RT: running",
+        "zh": "区域实时: 运行中",
+    },
+    "status.region_rt_paused": {
+        "en": "Region RT: paused",
+        "zh": "区域实时: 已暂停",
+    },
+    "status.region_rt_stopped": {
+        "en": "Region RT: stopped",
+        "zh": "区域实时: 已停止",
+    },
+    "status.region_rt_error": {
+        "en": "Region RT: error: {error}",
+        "zh": "区域实时: 错误: {error}",
+    },
+    "status.region_rt_init_failed": {
+        "en": "Region RT: init failed",
+        "zh": "区域实时: 初始化失败",
+    },
+    "status.region_selecting": {
+        "en": "Region: selecting",
+        "zh": "区域: 选择中",
+    },
+    "field.hotkey_region_rt": {
+        "en": "Region RT Hotkey",
+        "zh": "区域实时翻译快捷键",
     },
 
     # ── OCR 引擎信息 ──
@@ -563,6 +631,40 @@ STRINGS: dict[str, dict[str, str]] = {
         "zh": "屏幕翻译",
     },
 
+    # ── 摄像头分辨率不匹配 ──
+    "dlg.camera_resolution_mismatch": {
+        "en": "Camera resolution ({cam_w}x{cam_h}) differs from screen resolution ({scr_w}x{scr_h}).\n\nThis may cause overlay position offset:\n• Camera < Screen → overlay shifted top-left\n• Camera > Screen → overlay shifted bottom-right\n\nContinue using this camera?",
+        "zh": "摄像头分辨率 ({cam_w}x{cam_h})\n与屏幕分辨率 ({scr_w}x{scr_h}) 不一致。\n\n可能导致覆盖层位置偏移：\n• 摄像头<屏幕 → 覆盖层偏左上\n• 摄像头>屏幕 → 覆盖层偏右下\n\n是否继续使用此摄像头？",
+    },
+    "dlg.camera_resolution_title": {
+        "en": "Resolution Mismatch",
+        "zh": "分辨率不一致",
+    },
+    "dlg.camera_scale_prompt": {
+        "en": "Enable automatic coordinate scaling?\n\nOCRomapping: overlay pos = OCR pos × (screen resolution / camera resolution)\n\n• Only affects real-time (continuous) translation mode\n• Region / Single shot translations are NOT affected (use direct screen capture)",
+        "zh": "是否启用坐标自动缩放？\n\n缩放公式：覆盖层坐标 = OCR坐标 × (屏幕分辨率 / 摄像头分辨率)\n\n• 仅在实时翻译（连续）模式下生效\n• 划屏/单次翻译不受影响（使用直接截屏）",
+    },
+    "dlg.camera_scale_title": {
+        "en": "Coordinate Scaling",
+        "zh": "坐标缩放",
+    },
+    "dlg.camera_scale_yes": {
+        "en": "Enable Scaling",
+        "zh": "启用缩放",
+    },
+    "dlg.camera_scale_no": {
+        "en": "Don't Enable",
+        "zh": "不启用",
+    },
+    "dlg.camera_scale_screen_res": {
+        "en": "Open at Screen Resolution ({w}x{h})",
+        "zh": "按屏幕分辨率打开 ({w}x{h})",
+    },
+    "dlg.camera_countdown": {
+        "en": "Auto-selecting in {s}s...",
+        "zh": "{s} 秒后自动选择…",
+    },
+
     # ── 语言切换按钮提示 ──
     "btn.lang_toggle_tooltip": {
         "en": "Switch UI language / 切换界面语言",
@@ -573,5 +675,39 @@ STRINGS: dict[str, dict[str, str]] = {
     "test.connecting": {
         "en": "...",
         "zh": "…",
+    },
+
+    # ── 摄像头扫描 ──
+    "btn.scan_cameras": {
+        "en": "Scan Cameras",
+        "zh": "扫描摄像头",
+    },
+    "btn.scanning": {
+        "en": "Scanning...",
+        "zh": "扫描中…",
+    },
+    "field.select_camera": {
+        "en": "Camera:",
+        "zh": "摄像头:",
+    },
+    "camera.none_found": {
+        "en": "(No cameras found)",
+        "zh": "(未发现摄像头)",
+    },
+    "dlg.no_camera_title": {
+        "en": "No Camera Selected",
+        "zh": "未选择摄像头",
+    },
+    "dlg.no_camera_msg": {
+        "en": "Please select a camera in the Capture tab before starting real-time translation.\n\n1. Go to the Capture tab\n2. Click \"Scan Cameras\"\n3. Select a camera from the dropdown\n4. Then try again",
+        "zh": "在启动实时翻译前，请先在「采集」选项卡中选择摄像头。\n\n1. 切换到「采集」选项卡\n2. 点击「扫描摄像头」\n3. 从下拉框中选择一个摄像头\n4. 然后重试",
+    },
+    "camera.scan_result": {
+        "en": "Found {count} camera(s)",
+        "zh": "发现 {count} 个摄像头",
+    },
+    "camera.scan_failed": {
+        "en": "Camera scan failed: {error}",
+        "zh": "摄像头扫描失败: {error}",
     },
 }
