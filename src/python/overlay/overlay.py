@@ -17,6 +17,7 @@ overlay/overlay.py — 覆盖层模块
 import sys
 import ctypes
 import ctypes.wintypes
+import threading
 import numpy as np
 import wx
 from dataclasses import dataclass
@@ -84,6 +85,9 @@ def _get_dpi_scale_for_window(hwnd=None):
     try:
         shcore = ctypes.windll.shcore
         user32 = ctypes.windll.user32
+        # 声明返回类型为句柄，避免 64 位下默认 c_int 截断
+        user32.MonitorFromWindow.restype = ctypes.wintypes.HANDLE
+        user32.MonitorFromPoint.restype = ctypes.wintypes.HANDLE
         if hwnd:
             monitor = user32.MonitorFromWindow(hwnd, 0x00000002)  # MONITOR_DEFAULTTONEAREST
         else:
@@ -191,6 +195,12 @@ class OverlayWindow(wx.Frame):
         # 字号→字体映射缓存（用于堆叠缩小）
         self._font_cache: dict[int, wx.Font] = {}
 
+        # 重绘去重：已成功渲染到屏的内容签名（内容未变时跳过重绘）
+        self._rendered_sig: Optional[tuple] = None
+        # 全透明位图初始化用的零字节缓存（避免每周期重新分配大块 bytes）
+        self._zero_rgb: Optional[bytes] = None
+        self._zero_alpha: Optional[bytes] = None
+
         # 获取全屏尺寸（使用与截图一致的物理像素）
         # 避免使用 wx.Display(0).GetClientArea()（排除了任务栏的工作区），
         # 确保覆盖层位图尺寸与截图尺寸一致，防止底部文本被裁剪。
@@ -295,6 +305,9 @@ class OverlayWindow(wx.Frame):
 
     def _set_items_impl(self, items: list[OverlayItem]):
         """（主线程）原子替换覆盖项并重绘"""
+        if not self:  # C++ 对象已销毁（退出时 CallAfter 迟到）
+            return
+        new_sig = self._items_signature(items)
         self._items = items
         # 用户正在按住隐藏键 → 只存不显示
         if self._user_hidden:
@@ -304,15 +317,21 @@ class OverlayWindow(wx.Frame):
                 self.Show(True)
             else:
                 return  # 窗口未显示且无内容，无需操作
-        # 窗口已显示：有内容时绘制，无内容时渲染透明覆盖层
+        # 内容未变化且屏上已是该内容的渲染结果 → 跳过冗余重绘（省全屏位图绘制）
+        if items and new_sig == self._rendered_sig:
+            return
         self.Raise()
         self._render_to_layered_window()
 
     def _clear_impl(self):
         """（主线程）清除覆盖项 — 渲染透明覆盖层而非隐藏窗口"""
+        if not self:  # C++ 对象已销毁（退出时 CallAfter 迟到）
+            return
         self._items = []
         self._user_hidden = False  # 清除时自动解除隐藏状态
         if self.IsShown():
+            if self._rendered_sig == ():
+                return  # 屏上已是全透明，无需重绘
             # 渲染全透明覆盖层，避免隐藏/显示窗口触发 Windows 任务栏逻辑
             self._render_to_layered_window()
 
@@ -326,6 +345,8 @@ class OverlayWindow(wx.Frame):
 
     def _hide_impl(self):
         """（主线程）隐藏覆盖层"""
+        if not self:  # C++ 对象已销毁（退出时 CallAfter 迟到）
+            return
         if self.IsShown():
             self.Show(False)
 
@@ -364,11 +385,18 @@ class OverlayWindow(wx.Frame):
         # 清空字体缓存，下次渲染时重建
         self._cached_font = None
         self._font_cache.clear()
+        # 渲染参数变化 → 相同内容也会产生不同画面，旧签名作废
+        self._rendered_sig = None
         # 如果当前有内容则立即重绘
         if self._items and self.IsShown():
             self._render_to_layered_window()
 
     # ── Per-pixel Alpha 渲染 ───────────────────────────────────────
+
+    @staticmethod
+    def _items_signature(items: list) -> tuple:
+        """计算覆盖项内容签名（位置+文本），用于跳过冗余重绘"""
+        return tuple((it.x, it.y, it.w, it.h, it.text) for it in items)
 
     def _render_to_layered_window(self):
         """
@@ -393,8 +421,12 @@ class OverlayWindow(wx.Frame):
         # 显式将 RGB 和 alpha 数据置零，使位图初始为全透明。
         # GDI+ 默认 SourceOver 混合模式下，用透明画刷绘制不会改变目标像素，
         # 因此不能依赖 GDI+ 来清除背景，必须直接在位图数据中清零。
-        image.SetData(b'\x00' * (w * h * 3))
-        image.SetAlpha(b'\x00' * (w * h))
+        # 零字节缓冲缓存复用，避免每周期重复分配大块 bytes。
+        if self._zero_rgb is None or len(self._zero_rgb) != w * h * 3:
+            self._zero_rgb = b'\x00' * (w * h * 3)
+            self._zero_alpha = b'\x00' * (w * h)
+        image.SetData(self._zero_rgb)
+        image.SetAlpha(self._zero_alpha)
         bitmap = wx.Bitmap(image, 32)
         if not bitmap.IsOk():
             print("[Overlay] Failed to create 32-bit bitmap")
@@ -516,6 +548,9 @@ class OverlayWindow(wx.Frame):
                 err = ctypes.get_last_error()
                 print(f"[Overlay] UpdateLayeredWindow failed, error={err}")
                 sys.stdout.flush()
+            else:
+                # 渲染成功 → 更新已渲染内容签名（供去重判断）
+                self._rendered_sig = self._items_signature(self._items)
 
             _gdi32.SelectObject(src_dc, old_bmp)
             _gdi32.DeleteObject(h_bmp)
@@ -559,7 +594,9 @@ class OverlayWindow(wx.Frame):
     def measure_text_block_height(self, items: list, font_size: int) -> int:
         """测量一组 OverlayItem 在指定字号下的总渲染高度（含行间距）
 
-        支持文本内含换行符 \\n：逐行累加高度。
+        线程安全：从后台线程调用时自动派发到主线程执行 wx GDI 测量
+        （wx.ScreenDC / GetFullTextExtent 不允许在非主线程使用），
+        主线程超时未返回时使用基于字号的估算值兜底。
 
         Args:
             items: OverlayItem 列表
@@ -567,6 +604,40 @@ class OverlayWindow(wx.Frame):
 
         Returns:
             总像素高度（所有 item 高度之和 + 间距）
+        """
+        if wx.IsMainThread():
+            return self._measure_text_block_height_impl(items, font_size)
+
+        result = [self._estimate_block_height(items, font_size)]
+        done = threading.Event()
+
+        def _run():
+            try:
+                result[0] = self._measure_text_block_height_impl(items, font_size)
+            except Exception as e:
+                print(f"[Overlay] measure_text_block_height error: {e}")
+            finally:
+                done.set()
+
+        wx.CallAfter(_run)
+        done.wait(timeout=2.0)
+        return result[0]
+
+    @staticmethod
+    def _estimate_block_height(items: list, font_size: int) -> int:
+        """不调用 wx GDI 的高度估算（主线程不可用时的兜底）"""
+        lines = 0
+        for item in items:
+            if item.text:
+                lines += max(1, len(item.text.split("\n")))
+            else:
+                lines += 1
+        return lines * (font_size + 8) + 4 * max(0, len(items) - 1)
+
+    def _measure_text_block_height_impl(self, items: list, font_size: int) -> int:
+        """（仅主线程）实际执行 wx GDI 测量
+
+        支持文本内含换行符 \\n：逐行累加高度。
         """
         if not items:
             return 0
@@ -604,8 +675,24 @@ class OverlayWindow(wx.Frame):
     ) -> tuple[int, int]:
         """测量文本在指定字号下的像素宽高，不修改 GC 的永久状态
 
+        支持 \\n 多行：宽取最长行、高为各行之和。
         返回 (width, height)，即使 GDI+ 调用失败也返回安全默认值。
         """
+        if "\n" in text:
+            font = self._get_font_for_size(font_size)
+            gc.SetFont(font, self._text_color)
+            max_w, total_h = 0, 0
+            for line in text.split("\n"):
+                if line:
+                    try:
+                        lw, lh, _, _ = gc.GetFullTextExtent(line)
+                    except Exception:
+                        lw, lh = font_size * len(line), font_size + 4
+                else:
+                    lw, lh = 0, font_size + 4
+                max_w = max(max_w, lw)
+                total_h += lh
+            return max_w, total_h
         try:
             font = self._get_font_for_size(font_size)
             gc.SetFont(font, self._text_color)
@@ -731,10 +818,8 @@ class OverlayWindow(wx.Frame):
             font_size = item.font_size if item.font_size is not None else self._font_size
             font = self._get_font_for_size(font_size)
             gc.SetFont(font, self._text_color)
-            try:
-                tw, th, _, _ = gc.GetFullTextExtent(item.text)
-            except Exception:
-                tw, th = font_size * len(item.text), font_size + 4
+            # 多行文本逐行测量：宽取最长行、高为各行之和（与绘制逻辑一致）
+            tw, th = self._measure_text_extent(gc, item.text, font_size)
             rect_w = tw + padding * 2
             rect_h = th + padding * 2
         else:
@@ -747,13 +832,24 @@ class OverlayWindow(wx.Frame):
         gc.SetPen(wx.Pen(wx.Colour(0, 0, 0, 0)))
         gc.DrawRectangle(x, y, rect_w, rect_h)
 
-        # 2. 绘制译文
+        # 2. 绘制译文（多行文本逐行绘制，与测量逻辑一致）
         if item.text:
             text_x = x + margin + padding
             text_y = y + margin + padding
-            gc.DrawText(item.text, text_x, text_y)
+            if "\n" in item.text:
+                for line in item.text.split("\n"):
+                    if line:
+                        gc.DrawText(line, text_x, text_y)
+                        try:
+                            _, lh, _, _ = gc.GetFullTextExtent(line)
+                        except Exception:
+                            lh = font_size + 4
+                    else:
+                        lh = font_size + 4
+                    text_y += lh
+            else:
+                gc.DrawText(item.text, text_x, text_y)
 
-    # ── 向后兼容 ────────────────────────────────────────────────────
 
     # ── 标定模式 ──────────────────────────────────────────────────
 
@@ -776,6 +872,8 @@ class OverlayWindow(wx.Frame):
         self._calibration_mode = True
         self._calib_ocr_items = ocr_items
         self._calib_overlay_items = overlay_items
+        # 标定渲染与正常渲染内容不同，作废旧签名
+        self._rendered_sig = None
         if self._user_hidden:
             return
         if not self.IsShown():
@@ -933,13 +1031,9 @@ class OverlayWindow(wx.Frame):
         self._calibration_mode = False
         self._calib_ocr_items = []
         self._calib_overlay_items = []
+        # 退出标定后需重新渲染正常覆盖层，旧签名作废
+        self._rendered_sig = None
         if self._items:
             self._render_to_layered_window()
         elif self.IsShown():
             self._render_to_layered_window()
-
-    # ── 向后兼容 ──────────────────────────────────────────────────
-
-    def update_items(self, items: list[OverlayItem]):
-        """更新覆盖层显示的文本项（向后兼容）"""
-        self.set_items(items)

@@ -9,6 +9,7 @@ import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from requests.adapters import HTTPAdapter
 from typing import Optional
 
 from ..config.settings import TranslatorConfig, AppConfig
@@ -37,21 +38,42 @@ class TranslatorBackend(ABC):
     ) -> list[TranslationResult]:
         """并行翻译多条文本"""
         results: list[TranslationResult] = [None] * len(texts)
-        with ThreadPoolExecutor(max_workers=parallel) as executor:
-            future_to_idx = {
-                executor.submit(self.translate_one, t): i
-                for i, t in enumerate(texts)
-            }
-            for future in as_completed(future_to_idx):
-                idx = future_to_idx[future]
-                try:
-                    results[idx] = future.result()
-                except Exception as e:
-                    results[idx] = TranslationResult(
-                        text=texts[idx], original=texts[idx],
-                        status="error", error_msg=str(e),
-                    )
+        # 复用常驻线程池，避免每次批量翻译都重建线程
+        executor = self._get_executor(parallel)
+        future_to_idx = {
+            executor.submit(self.translate_one, t): i
+            for i, t in enumerate(texts)
+        }
+        for future in as_completed(future_to_idx):
+            idx = future_to_idx[future]
+            try:
+                results[idx] = future.result()
+            except Exception as e:
+                results[idx] = TranslationResult(
+                    text=texts[idx], original=texts[idx],
+                    status="error", error_msg=str(e),
+                )
         return results
+
+    def _get_executor(self, parallel: int) -> ThreadPoolExecutor:
+        """获取常驻翻译线程池；并发数变化时重建"""
+        parallel = max(1, int(parallel))
+        if self._executor is None or self._executor_workers != parallel:
+            if self._executor is not None:
+                self._executor.shutdown(wait=False)
+            self._executor = ThreadPoolExecutor(max_workers=parallel)
+            self._executor_workers = parallel
+        return self._executor
+
+    def close(self):
+        """释放资源（可选，默认空实现）"""
+        if self._executor is not None:
+            self._executor.shutdown(wait=False)
+            self._executor = None
+
+    # 常驻线程池（translate_batch 首次调用时懒初始化）
+    _executor: Optional[ThreadPoolExecutor] = None
+    _executor_workers: int = 0
 
 
 class LlamaCppTranslator(TranslatorBackend):
@@ -66,6 +88,11 @@ class LlamaCppTranslator(TranslatorBackend):
         self._max_retries = config.llama.max_retries
         self._params = config.llama.inference_params
         self._translate_prompt = config.llama.translate_prompt
+        # 复用 HTTP 连接（keep-alive），避免每条翻译请求重复 TCP 握手
+        self._session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+        self._session.mount("http://", adapter)
+        self._session.mount("https://", adapter)
 
     def _build_prompt(self, text: str) -> str:
         return self._translate_prompt.format(text=text)
@@ -94,7 +121,7 @@ class LlamaCppTranslator(TranslatorBackend):
 
         for attempt in range(self._max_retries + 1):
             try:
-                resp = requests.post(
+                resp = self._session.post(
                     self._url, json=payload,
                     timeout=(5, self._timeout),  # (connect, read)
                 )
@@ -126,6 +153,14 @@ class LlamaCppTranslator(TranslatorBackend):
             status="error", elapsed_ms=elapsed,
             error_msg=last_err,
         )
+
+    def close(self):
+        """关闭常驻线程池与 HTTP 会话"""
+        super().close()
+        try:
+            self._session.close()
+        except Exception:
+            pass
 
 
 def create_translator(config: AppConfig) -> TranslatorBackend:

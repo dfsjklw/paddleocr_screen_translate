@@ -2,11 +2,12 @@
 pipeline/pipeline.py — 核心翻译流水线调度
 
 完整流程：采集帧 → OCR 识别 → 翻译 → 清除旧覆盖 → 覆盖新文本
-支持：暂停/继续、差异检测跳过、周期计时
+支持：暂停/继续、周期计时
 """
 import os
 import threading
 import time as time_module
+from collections import OrderedDict
 import numpy as np
 import cv2
 from typing import Optional, Callable
@@ -59,9 +60,17 @@ class Pipeline:
         self._paused = False
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        # init 互斥锁：防止单次/划屏/RT 热键并发触发双重 init
+        self._init_lock = threading.Lock()
+        # 单次类翻译（全屏/划屏）统一忙碌标志，防止并发双重 init
+        self._oneshot_busy = False
+        self._oneshot_lock = threading.Lock()
 
-        # 翻译结果缓存 (原文 → 译文)
-        self._translation_cache: dict[str, str] = {}
+        # 翻译结果缓存 (原文 → 译文)，LRU 有界防止长时间运行内存增长
+        self._translation_cache: OrderedDict[str, str] = OrderedDict()
+        self._cache_max_size: int = 2000
+        # 当前 OCR 引擎对应的配置指纹（未变化时复用引擎，避免重复加载模型）
+        self._ocr_config_fp: Optional[tuple] = None
         # 摄像头实际分辨率（init 时记录，用于坐标缩放）
         self._camera_w: int = 0
         self._camera_h: int = 0
@@ -73,11 +82,15 @@ class Pipeline:
         self._region_rt_pending_items: list = []
 
     def init(self, skip_capture: bool = False) -> bool:
-        """初始化所有子模块
+        """初始化所有子模块（互斥，防止并发双重 init）
 
         Args:
             skip_capture: 若为 True，跳过摄像头初始化（用于截屏式单次翻译/区域翻译）
         """
+        with self._init_lock:
+            return self._init_impl(skip_capture)
+
+    def _init_impl(self, skip_capture: bool = False) -> bool:
         self._on_status("Initializing...")
 
         # 捕获 — 可选（单次/区域翻译使用传入截图帧时跳过）
@@ -108,26 +121,34 @@ class Pipeline:
             self._camera_w = 0
             self._camera_h = 0
 
-        # 先关闭旧的 OCR 引擎（如果有），再创建新的
-        if self._ocr is not None:
-            try:
-                self._ocr.shutdown()
-            except Exception:
-                pass
-            self._ocr = None
-
-        # OCR（通过工厂函数选择引擎）
-        engine_name = self._config.ocr.engine if hasattr(self._config.ocr, 'engine') else "paddle"
-        print(f"[Pipeline] Creating OCR engine: {engine_name}")
-        import sys; sys.stdout.flush()
-        self._ocr = create_ocr_engine(self._config)
-        if self._ocr is None:
-            self._on_status("Warning: OCR init failed")
-            print("[Pipeline] OCR engine creation returned None")
+        # OCR（配置未变化时复用现有引擎，避免每次单次/划屏翻译都重新加载 ONNX 模型）
+        fp = self._ocr_config_fingerprint()
+        if self._ocr is not None and fp == self._ocr_config_fp:
+            print("[Pipeline] OCR engine reused (config unchanged)")
             import sys; sys.stdout.flush()
-            return False
-        print(f"[Pipeline] OCR engine created: {type(self._ocr).__name__}")
-        import sys; sys.stdout.flush()
+        else:
+            # 先关闭旧的 OCR 引擎（如果有），再创建新的
+            if self._ocr is not None:
+                try:
+                    self._ocr.shutdown()
+                except Exception:
+                    pass
+                self._ocr = None
+                self._ocr_config_fp = None
+
+            # OCR（通过工厂函数选择引擎）
+            engine_name = self._config.ocr.engine if hasattr(self._config.ocr, 'engine') else "paddle"
+            print(f"[Pipeline] Creating OCR engine: {engine_name}")
+            import sys; sys.stdout.flush()
+            self._ocr = create_ocr_engine(self._config)
+            if self._ocr is None:
+                self._on_status("Warning: OCR init failed")
+                print("[Pipeline] OCR engine creation returned None")
+                import sys; sys.stdout.flush()
+                return False
+            self._ocr_config_fp = fp
+            print(f"[Pipeline] OCR engine created: {type(self._ocr).__name__}")
+            import sys; sys.stdout.flush()
 
         # 翻译器
         try:
@@ -148,6 +169,40 @@ class Pipeline:
         self._on_status("Ready")
         return True
 
+    # ── 内部工具方法 ────────────────────────────────────────────────────────
+
+    def _ocr_config_fingerprint(self) -> tuple:
+        """计算影响 OCR 引擎行为的配置指纹，指纹不变时可复用引擎"""
+        c = self._config.ocr
+        return (
+            getattr(c, 'engine', 'onnx'),
+            getattr(c, 'det_model_dir', ''),
+            getattr(c, 'rec_model_dir', ''),
+            getattr(c, 'det_limit_side', 0),
+            getattr(c, 'det_unclip_ratio', 0.0),
+            getattr(c, 'det_box_thresh', 0.0),
+            getattr(c, 'det_binary_thresh', 0.0),
+            getattr(c, 'min_confidence', 0.0),
+            getattr(c, 'rec_batch_size', 0),
+            getattr(c, 'use_directml', False),
+        )
+
+    def _cache_get(self, text: str) -> Optional[str]:
+        """LRU 缓存查询，命中时刷新访问顺序"""
+        cache = self._translation_cache
+        if text in cache:
+            cache.move_to_end(text)
+            return cache[text]
+        return None
+
+    def _cache_put(self, text: str, translation: str):
+        """LRU 缓存写入，超过上限时淘汰最久未用条目"""
+        cache = self._translation_cache
+        cache[text] = translation
+        cache.move_to_end(text)
+        while len(cache) > self._cache_max_size:
+            cache.popitem(last=False)
+
     def start(self):
         """启动流水线线程"""
         if self._running:
@@ -162,7 +217,9 @@ class Pipeline:
         """停止流水线并清除覆盖层"""
         self._running = False
         if self._thread:
-            self._thread.join(timeout=5)
+            # 超时放宽到 10s：区域实时翻译线程共用 self._thread，
+            # 需等待其当前周期（截图+OCR+翻译）完成才能退出
+            self._thread.join(timeout=10)
             self._thread = None
         self._overlay.hide_overlay()
         self._on_status("Stopped")
@@ -175,40 +232,17 @@ class Pipeline:
         status = "Paused" if self._paused else "Running"
         self._on_status(status)
 
-    def run_once(self, on_start=None, on_done=None):
-        """执行单次翻译（在后台线程中运行）
+    def _acquire_oneshot(self) -> bool:
+        """尝试占用单次类翻译槽位；已被占用时返回 False"""
+        with self._oneshot_lock:
+            if self._oneshot_busy:
+                return False
+            self._oneshot_busy = True
+            return True
 
-        Args:
-            on_start: 开始单次翻译时的回调
-            on_done: 单次翻译完成时的回调
-        """
-        if not hasattr(self, '_single_shot_running'):
-            self._single_shot_running = False
-
-        if self._single_shot_running:
-            return  # 单次翻译已在执行中
-
-        def _single_shot():
-            self._single_shot_running = True
-            if on_start:
-                on_start()
-            try:
-                # 始终重新初始化以应用最新的配置（包括 OCR 引擎切换）
-                self._on_status("Single: initializing...")
-                if not self.init():
-                    self._on_status("Single: init failed")
-                    return
-                self._on_status("Single: capturing...")
-                self._execute_cycle()
-                self._on_status("Single: done")
-            except Exception as e:
-                self._on_status(f"Single: error: {e}")
-            finally:
-                self._single_shot_running = False
-                if on_done:
-                    on_done()
-
-        threading.Thread(target=_single_shot, daemon=True).start()
+    def _release_oneshot(self):
+        with self._oneshot_lock:
+            self._oneshot_busy = False
 
     def run_region_translate(
         self, frame: np.ndarray, region_left: int, region_top: int,
@@ -226,14 +260,10 @@ class Pipeline:
             on_start: 开始时的回调
             on_done: 完成时的回调
         """
-        if not hasattr(self, '_region_translate_running'):
-            self._region_translate_running = False
-
-        if self._region_translate_running:
-            return  # 划屏翻译已在执行中
+        if not self._acquire_oneshot():
+            return  # 单次类翻译已在执行中
 
         def _region_shot():
-            self._region_translate_running = True
             if on_start:
                 on_start()
             try:
@@ -250,7 +280,7 @@ class Pipeline:
             except Exception as e:
                 self._on_status(f"Region: error: {e}")
             finally:
-                self._region_translate_running = False
+                self._release_oneshot()
                 if on_done:
                     on_done()
 
@@ -271,14 +301,10 @@ class Pipeline:
             on_start: 开始回调（在后台线程中调用）
             on_done: 完成回调（在后台线程中调用）
         """
-        if not hasattr(self, '_single_shot_running'):
-            self._single_shot_running = False
-
-        if self._single_shot_running:
-            return  # 单次翻译已在执行中
+        if not self._acquire_oneshot():
+            return  # 单次类翻译已在执行中
 
         def _fullscreen_shot():
-            self._single_shot_running = True
             if on_start:
                 on_start()
             try:
@@ -299,7 +325,7 @@ class Pipeline:
                 import traceback
                 traceback.print_exc()
             finally:
-                self._single_shot_running = False
+                self._release_oneshot()
                 if on_done:
                     on_done()
 
@@ -349,7 +375,7 @@ class Pipeline:
 
     def stop_region_rt(self):
         """停止区域实时翻译（非阻塞：信号通知后台线程自行退出）"""
-        if not self._region_rt_running:
+        if not getattr(self, '_region_rt_running', False):
             return
         self._region_rt_running = False
         self._region_rt_mode = False
@@ -368,7 +394,6 @@ class Pipeline:
         from ..capture.screenshot import capture_screen_region, get_screen_size
 
         region_left, region_top, region_w, region_h = self._region_rt_rect
-        interval = self._config.pipeline.cycle_interval
 
         # 初始化 OCR + 翻译器
         if not self.init(skip_capture=True):
@@ -440,7 +465,8 @@ class Pipeline:
                 import traceback
                 traceback.print_exc()
 
-            # 周期等待
+            # 周期等待（每轮重读配置，GUI 修改后立即生效）
+            interval = self._config.pipeline.cycle_interval
             elapsed = time_module.perf_counter() - cycle_start
             sleep_time = interval - elapsed
             if sleep_time > 0:
@@ -505,11 +531,21 @@ class Pipeline:
 
     def shutdown(self):
         """释放所有资源"""
+        # 先停区域实时翻译：置位标志让后台线程自行退出，
+        # 否则 stop() 会对其 join 白等超时，且退出期间
+        # RT 循环会继续向已销毁的覆盖层窗口派发渲染请求
+        if getattr(self, '_region_rt_running', False):
+            self.stop_region_rt()
         self.stop()
         if self._capture:
             self._capture.close()
         if self._ocr:
             self._ocr.shutdown()
+        if self._translator is not None:
+            try:
+                self._translator.close()
+            except Exception:
+                pass
         if self._logger:
             self._logger.close()
         if self._coord_logger is not None:
@@ -519,8 +555,6 @@ class Pipeline:
 
     def _run_loop(self):
         """主循环"""
-        interval = self._config.pipeline.cycle_interval
-
         while self._running:
             if self._paused:
                 time_module.sleep(0.1)
@@ -529,7 +563,8 @@ class Pipeline:
             cycle_start = time_module.perf_counter()
             self._execute_cycle()
 
-            # 等待剩余时间以维持周期
+            # 等待剩余时间以维持周期（每轮重读配置，GUI 修改后立即生效）
+            interval = self._config.pipeline.cycle_interval
             elapsed = time_module.perf_counter() - cycle_start
             sleep_time = interval - elapsed
             if sleep_time > 0:
@@ -579,10 +614,9 @@ class Pipeline:
 
         ocr_result = self._ocr.process(ocr_frame) if self._ocr else OcrOutput(boxes=[])
         ocr_total_ms = timer.elapsed_ms()
-        # PaddleOCR predict() 是单一调用，无法分离 det/rec 耗时；
-        # 使用总耗时作为 det_time，rec 置 0
-        cycle_log.ocr_det_ms = ocr_total_ms
-        cycle_log.ocr_rec_ms = 0.0
+        # 优先使用引擎内部分段耗时；引擎未提供时用总耗时兜底
+        cycle_log.ocr_det_ms = ocr_result.det_time_ms or ocr_total_ms
+        cycle_log.ocr_rec_ms = ocr_result.rec_time_ms
 
         boxes = ocr_result.boxes
 
@@ -645,12 +679,13 @@ class Pipeline:
         # ── 4. 翻译 ──
         timer.start()
         texts = [tb.text for tb in boxes]
-        # 使用缓存
+        # 使用缓存（LRU 有界）
         to_translate = []
         cache_hits = {}
         for i, text in enumerate(texts):
-            if text in self._translation_cache:
-                cache_hits[i] = self._translation_cache[text]
+            cached = self._cache_get(text)
+            if cached is not None:
+                cache_hits[i] = cached
             else:
                 to_translate.append((i, text))
 
@@ -666,7 +701,7 @@ class Pipeline:
             for j, (orig_idx, orig_text) in enumerate(to_translate):
                 translations[orig_idx] = batch_results[j]
                 if batch_results[j].status == "ok":
-                    self._translation_cache[orig_text] = batch_results[j].text
+                    self._cache_put(orig_text, batch_results[j].text)
 
         # 填充缓存命中
         for i, cached_text in cache_hits.items():
@@ -794,8 +829,9 @@ class Pipeline:
 
         ocr_result = self._ocr.process(ocr_frame) if self._ocr else OcrOutput(boxes=[])
         ocr_total_ms = timer.elapsed_ms()
-        cycle_log.ocr_det_ms = ocr_total_ms
-        cycle_log.ocr_rec_ms = 0.0
+        # 优先使用引擎内部分段耗时；引擎未提供时用总耗时兜底
+        cycle_log.ocr_det_ms = ocr_result.det_time_ms or ocr_total_ms
+        cycle_log.ocr_rec_ms = ocr_result.rec_time_ms
 
         boxes = ocr_result.boxes
 
@@ -857,8 +893,9 @@ class Pipeline:
         to_translate = []
         cache_hits = {}
         for i, text in enumerate(texts):
-            if text in self._translation_cache:
-                cache_hits[i] = self._translation_cache[text]
+            cached = self._cache_get(text)
+            if cached is not None:
+                cache_hits[i] = cached
             else:
                 to_translate.append((i, text))
 
@@ -873,7 +910,7 @@ class Pipeline:
             for j, (orig_idx, orig_text) in enumerate(to_translate):
                 translations[orig_idx] = batch_results[j]
                 if batch_results[j].status == "ok":
-                    self._translation_cache[orig_text] = batch_results[j].text
+                    self._cache_put(orig_text, batch_results[j].text)
 
         for i, cached_text in cache_hits.items():
             translations[i] = TranslationResult(
@@ -1062,82 +1099,3 @@ class Pipeline:
               f"({src_w}x{src_h}) → ({scr_w}x{scr_h}) "
               f"scale=({scale_x:.4f}, {scale_y:.4f})")
         import sys; sys.stdout.flush()
-
-    def _merge_adjacent_boxes(self, boxes: list[TextBox]) -> list[TextBox]:
-        """
-        合并空间上相邻的文本框
-        
-        策略：
-        1. 按Y坐标分组（同一行）
-        2. 在同一行内，按X坐标排序
-        3. 合并水平距离较近的文本框
-        """
-        if not boxes:
-            return []
-        
-        # 按Y坐标分组（允许一定误差）
-        y_tolerance = 10  # Y坐标容差
-        rows = {}
-        for box in boxes:
-            y_center = (box.points[0][1] + box.points[2][1]) / 2
-            row_key = round(y_center / y_tolerance) * y_tolerance
-            
-            if row_key not in rows:
-                rows[row_key] = []
-            rows[row_key].append(box)
-        
-        merged_boxes = []
-        for row_key, row_boxes in rows.items():
-            # 按X坐标排序
-            row_boxes.sort(key=lambda b: b.points[0][0])
-            
-            # 合并相邻的文本框
-            current_group = [row_boxes[0]]
-            for box in row_boxes[1:]:
-                last_box = current_group[-1]
-                
-                # 计算水平距离
-                last_x_end = max(p[0] for p in last_box.points)
-                curr_x_start = min(p[0] for p in box.points)
-                gap = curr_x_start - last_x_end
-                
-                # 如果距离小于阈值，合并
-                if gap < 30:  # 30像素以内的视为相邻
-                    # 合并文本
-                    merged_text = last_box.text + (" " if gap > 5 else "") + box.text
-                    
-                    # 创建新的合并文本框
-                    all_points = last_box.points + box.points
-                    xs = [p[0] for p in all_points]
-                    ys = [p[1] for p in all_points]
-                    
-                    # 计算包围框
-                    x_min, y_min = min(xs), min(ys)
-                    x_max, y_max = max(xs), max(ys)
-                    
-                    new_box = TextBox(
-                        points=[
-                            (x_min, y_min),
-                            (x_max, y_min),
-                            (x_max, y_max),
-                            (x_min, y_max)
-                        ],
-                        text=merged_text,
-                        det_score=min(last_box.det_score, box.det_score),
-                        rec_score=min(last_box.rec_score, box.rec_score)
-                    )
-                    current_group[-1] = new_box
-                else:
-                    # 距离太远，开始新组
-                    merged_boxes.extend(current_group)
-                    current_group = [box]
-            
-            merged_boxes.extend(current_group)
-        
-        # 过滤掉太短的文本（可能是噪声）
-        filtered_boxes = [
-            box for box in merged_boxes 
-            if len(box.text.strip()) >= 2 or any(c.isalpha() for c in box.text)
-        ]
-        
-        return filtered_boxes

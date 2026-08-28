@@ -8,6 +8,10 @@ capture:
   camera_index: -1
   # 采集帧率
   fps: 10
+  # screen 后端专用: 显示器索引 (1=主显示器)，directshow 模式下忽略
+  monitor: 1
+  # screen 后端专用: 截图区域 [x, y, w, h]，null = 全屏
+  region: null
 
 ocr:
   # OCR引擎: "onnx" (PP-OCRv6, 默认，也是唯一支持)
@@ -84,6 +88,13 @@ pipeline:
   downscale_max_size: 0
   # 小图放大: 图像宽或高小于300px时放大3x以提高OCR识别率
   upscale_small_image: false
+  # 摄像头分辨率与屏幕不一致时，自动将 OCR 坐标缩放到屏幕坐标
+  camera_screen_scale: false
+  # 优先尝试以屏幕分辨率打开摄像头
+  prefer_screen_resolution: false
+  # OBS 虚拟摄像头输出分辨率（来自 OBS global.ini），用于精确坐标缩放；0=自动探测
+  obs_output_w: 0
+  obs_output_h: 0
 
 gui:
   # UI 语言: "en" (English) 或 "zh" (中文)

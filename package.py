@@ -17,7 +17,6 @@ package.py — PyInstaller 打包脚本
         PP-OCRv6_tiny_det_onnx/
         PP-OCRv6_tiny_rec_onnx/
 """
-import os
 import sys
 import shutil
 import subprocess
@@ -105,9 +104,8 @@ def build_exe():
         f"--distpath={TEMP_DIR}",
         f"--workpath={ROOT_DIR / 'build'}",
         "--exclude-module", "tkinter",
-        # 配置文件
-        "--add-data", f"config.yaml{os.pathsep}.",
-        # 隐式导入
+        # 隐式导入（config.yaml 不进包：运行时从 EXE 同级目录读取，
+        # 由 copy_model_dirs() 复制到输出目录，方便用户编辑）
         "--hidden-import", "yaml",
         "--hidden-import", "onnxruntime",
         "--hidden-import", "pyclipper",
@@ -116,7 +114,8 @@ def build_exe():
         "--hidden-import", "PIL.ImageGrab",
         "--hidden-import", "wx",
         "--hidden-import", "wx.adv",
-        "--hidden-import", "wx.html2",
+        "--hidden-import", "pygrabber.dshow_graph",
+        "--hidden-import", "mss",
         str(ROOT_DIR / "main.py"),
     ]
 

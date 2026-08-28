@@ -1720,63 +1720,60 @@ class MainWindow(wx.Frame):
 
     # ── Sync Config from GUI ───────────────────────────────────────
 
+    def _read_num(self, widget, conv, lo, hi, fallback):
+        """读取数值输入并钳制到 [lo, hi]；解析失败回退 fallback 并回填控件"""
+        try:
+            v = conv(widget.GetValue().strip())
+        except (ValueError, TypeError):
+            widget.SetValue(str(fallback))
+            return fallback
+        clamped = max(lo, min(hi, v))
+        if clamped != v:
+            widget.SetValue(str(clamped))
+        return clamped
+
     def sync_config_from_gui(self):
         cfg = self._config
+        rn = self._read_num
 
         cfg.translator.llama.url = self._url_input.GetValue().strip()
 
-        try: cfg.pipeline.cycle_interval = float(self._interval_input.GetValue())
-        except ValueError: pass
+        cfg.pipeline.cycle_interval = rn(self._interval_input, float, 0.2, 60.0, 2.0)
 
-        try: cfg.ocr.det_box_thresh = float(self._det_box_thresh_input.GetValue())
-        except ValueError: pass
-        try: cfg.ocr.det_binary_thresh = float(self._det_binary_thresh_input.GetValue())
-        except ValueError: pass
-        try: cfg.ocr.min_confidence = float(self._min_conf_input.GetValue())
-        except ValueError: pass
+        cfg.ocr.det_box_thresh = rn(self._det_box_thresh_input, float, 0.0, 1.0, 0.4)
+        cfg.ocr.det_binary_thresh = rn(self._det_binary_thresh_input, float, 0.0, 1.0, 0.2)
+        cfg.ocr.min_confidence = rn(self._min_conf_input, float, 0.0, 1.0, 0.5)
 
         ll = cfg.translator.llama
-        try: ll.timeout = int(self._timeout_input.GetValue())
-        except ValueError: pass
-        try: ll.max_retries = int(self._max_retries_input.GetValue())
-        except ValueError: pass
-        try: ll.parallel_requests = int(self._parallel_input.GetValue())
-        except ValueError: pass
-        try: ll.inference_params["temperature"] = float(self._temp_input.GetValue())
-        except ValueError: pass
-        try: ll.inference_params["top_k"] = int(self._topk_input.GetValue())
-        except ValueError: pass
-        try: ll.inference_params["top_p"] = float(self._topp_input.GetValue())
-        except ValueError: pass
-        try: ll.inference_params["repeat_penalty"] = float(self._rpen_input.GetValue())
-        except ValueError: pass
-        try: ll.inference_params["n_predict"] = int(self._npredict_input.GetValue())
-        except ValueError: pass
+        ll.timeout = rn(self._timeout_input, int, 1, 300, 30)
+        ll.max_retries = rn(self._max_retries_input, int, 0, 10, 2)
+        ll.parallel_requests = rn(self._parallel_input, int, 1, 16, 4)
+        ll.inference_params["temperature"] = rn(self._temp_input, float, 0.0, 2.0, 0.7)
+        ll.inference_params["top_k"] = rn(self._topk_input, int, 1, 200, 20)
+        ll.inference_params["top_p"] = rn(self._topp_input, float, 0.0, 1.0, 0.6)
+        ll.inference_params["repeat_penalty"] = rn(self._rpen_input, float, 0.5, 2.0, 1.05)
+        ll.inference_params["n_predict"] = rn(self._npredict_input, int, 1, 8192, 512)
         ll.translate_prompt = self._prompt_input.GetValue()
 
-        try: cfg.overlay.font_size = int(self._font_size_input.GetValue())
-        except ValueError: pass
-        try: cfg.overlay.min_font_size = int(self._min_font_size_input.GetValue())
-        except ValueError: pass
+        cfg.overlay.font_size = rn(self._font_size_input, int, 8, 72, 16)
+        cfg.overlay.min_font_size = rn(self._min_font_size_input, int, 6, 32, 8)
         cfg.overlay.font_family = self._font_family_input.GetValue().strip()
         cfg.overlay.text_color = self._text_color_input.GetValue().strip()
         cfg.overlay.background_color = self._bg_color_input.GetValue().strip()
-        try: cfg.overlay.background_opacity = float(self._bg_opacity_input.GetValue())
-        except ValueError: pass
+        cfg.overlay.background_opacity = rn(self._bg_opacity_input, float, 0.0, 1.0, 0.5)
         cfg.overlay.exclude_from_capture = self._tb_exclude.GetValue()
         cfg.overlay.stack_shrink = self._tb_stack_shrink.GetValue()
 
         cfg.capture.backend = self._backend_input.GetValue().strip()
-        try: cfg.capture.camera_index = int(self._cam_index_input.GetValue())
-        except ValueError: pass
-        try: cfg.capture.fps = int(self._fps_input.GetValue())
-        except ValueError: pass
+        cfg.capture.camera_index = rn(self._cam_index_input, int, -1, 16, -1)
+        cfg.capture.fps = rn(self._fps_input, int, 1, 240, 10)
 
         if hasattr(self, '_hotkey_single_input'):
             cfg.gui.hotkey_single_translate = self._hotkey_single_input.GetValue().strip()
             cfg.gui.hotkey_pause = self._hotkey_pause_input.GetValue().strip()
             cfg.gui.hotkey_quit = self._hotkey_quit_input.GetValue().strip()
             cfg.gui.hotkey_region_translate = self._hotkey_region_input.GetValue().strip()
+            cfg.gui.hotkey_region_rt = self._hotkey_region_rt_input.GetValue().strip()
             cfg.gui.hotkey_clear_overlay = self._hotkey_clear_input.GetValue().strip()
             cfg.gui.hotkey_hold_hide = self._hotkey_hold_hide_input.GetValue().strip()
 
@@ -1789,8 +1786,10 @@ class MainWindow(wx.Frame):
         return self._url_input.GetValue()
 
     def get_interval(self) -> float:
-        try: return float(self._interval_input.GetValue())
-        except ValueError: return 5.0
+        try:
+            return max(0.2, min(60.0, float(self._interval_input.GetValue())))
+        except ValueError:
+            return 2.0
 
     # ── Toggle / Checkbox Callbacks ────────────────────────────────
 

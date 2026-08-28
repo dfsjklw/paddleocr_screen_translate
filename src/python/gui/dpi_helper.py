@@ -22,6 +22,8 @@ def _compute_dpi_scale() -> float:
         import ctypes.wintypes
         shcore = ctypes.windll.shcore
         user32 = ctypes.windll.user32
+        # 声明返回类型为句柄，避免 64 位下默认 c_int 截断
+        user32.MonitorFromPoint.restype = ctypes.wintypes.HANDLE
         monitor = user32.MonitorFromPoint(
             ctypes.wintypes.POINT(0, 0), 0x00000001
         )

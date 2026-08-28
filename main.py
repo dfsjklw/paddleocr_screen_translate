@@ -340,7 +340,9 @@ class App(wx.App):
 
         # 销毁覆盖层窗口（必须显式销毁，否则 wx.App 主循环不会退出）
         if self._overlay:
-            self._overlay.hide_overlay()
+            # 同步隐藏：勿用 hide_overlay() 的 CallAfter 异步版本，
+            # 否则回调可能在窗口销毁后才执行，访问已销毁对象
+            self._overlay._hide_impl()
             self._overlay.Destroy()
             self._overlay = None
 
@@ -371,7 +373,9 @@ def main():
         config_path = os.path.join(_BASE_DIR, "config.yaml")
         config = load_config(config_path)
 
-    # DPI 感知 —— 必须在 import wx 和创建任何窗口前设置
+    # DPI 感知 —— 应在创建任何窗口前设置。
+    # 注: `import wx` 位于模块顶部，实际生效时机是 main() 中创建 App 之前；
+    # screen_translate.manifest 已声明 PerMonitorV2，此处为双保险。
     # 关键: 用 shcore.SetProcessDpiAwareness(2) (Win8.1+), 而不是
     # user32.SetProcessDpiAwarenessContext (在 python.exe 上经常失败).
     # 进程变为 PER_MONITOR_AWARE 后:

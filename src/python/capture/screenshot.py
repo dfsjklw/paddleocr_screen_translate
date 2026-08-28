@@ -8,6 +8,7 @@ capture/screenshot.py — 全屏截图工具（纯 Win32 GDI）
 """
 import ctypes
 import ctypes.wintypes
+import os
 import numpy as np
 from typing import Optional
 
@@ -163,8 +164,10 @@ def capture_screen_region(x: int, y: int, w: int, h: int) -> np.ndarray:
                     raise OSError(f"GetDIBits failed (err={ctypes.get_last_error()})")
 
                 # BGRA byte buffer → numpy BGR
+                # GetDIBits 32bpp BI_RGB 的内存布局即 BGRA，取前 3 通道就是 BGR，
+                # 与 cv2.VideoCapture / OCR 预处理的 BGR 约定保持一致（勿再反转通道）。
                 bgra = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 4)
-                bgr = bgra[:, :, :3][:, :, ::-1].copy()
+                bgr = bgra[:, :, :3].copy()
                 return bgr
 
             finally:
@@ -189,6 +192,8 @@ def get_dpi_info() -> dict:
     try:
         shcore = ctypes.windll.shcore
         _user32 = ctypes.windll.user32
+        # 声明返回类型为句柄，避免 64 位下默认 c_int 截断
+        _user32.MonitorFromPoint.restype = ctypes.wintypes.HANDLE
         monitor = _user32.MonitorFromPoint(
             ctypes.wintypes.POINT(0, 0), 0x00000001
         )

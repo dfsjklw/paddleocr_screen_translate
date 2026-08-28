@@ -40,6 +40,9 @@ easyocr_models/
 # ── 打包产物 ──
 *.zip
 *.7z
+dist_temp/
+# PyInstaller 生成的 spec 含机器绝对路径，每次构建重新生成
+ScreenTranslate.spec
 
 *.onnx
 inference.yml

@@ -11,6 +11,8 @@ import ctypes.wintypes
 from datetime import datetime, timezone
 from typing import Optional
 
+from . import MAX_LOG_SIZE, rotate_log_if_needed
+
 
 class CoordinateLogger:
     """
@@ -23,7 +25,10 @@ class CoordinateLogger:
     def __init__(self, log_dir: str):
         self._log_path = os.path.join(log_dir, "coordinate_debug.jsonl")
         os.makedirs(log_dir, exist_ok=True)
+        # 打开前检查轮转，避免旧日志无限增长
+        rotate_log_if_needed(self._log_path)
         self._file = open(self._log_path, "a", encoding="utf-8")
+        self._size = os.path.getsize(self._log_path) if os.path.exists(self._log_path) else 0
         self._record_id = 0
 
     def record(
@@ -81,6 +86,13 @@ class CoordinateLogger:
         line = json.dumps(record, ensure_ascii=False)
         self._file.write(line + "\n")
         self._file.flush()
+        # 累计大小超过上限时轮转并重新打开
+        self._size += len(line.encode("utf-8")) + 1
+        if self._size > MAX_LOG_SIZE:
+            self._file.close()
+            rotate_log_if_needed(self._log_path)
+            self._file = open(self._log_path, "a", encoding="utf-8")
+            self._size = 0
 
     def close(self):
         if self._file:
@@ -131,6 +143,8 @@ def get_dpi_info() -> dict:
         shcore = ctypes.windll.shcore
         # 主显示器
         _user32 = ctypes.windll.user32
+        # 声明返回类型为句柄，避免 64 位下默认 c_int 截断
+        _user32.MonitorFromPoint.restype = ctypes.wintypes.HANDLE
         monitor = _user32.MonitorFromPoint(
             ctypes.wintypes.POINT(0, 0), 0x00000001  # MONITOR_DEFAULTTONEAREST
         )

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from ..config.settings import LoggingConfig, AppConfig
+from . import MAX_LOG_SIZE, rotate_log_if_needed
 
 
 @dataclass
@@ -84,15 +85,35 @@ class CycleLogger:
         self._file = None
         self._ocr_file = None
         self._trans_file = None
+        # 各文件已写字节数（超过上限时轮转重建）
+        self._sizes: dict[str, int] = {}
 
         if self._enabled:
+            # 打开前检查轮转，避免旧日志无限增长
+            ocr_log_path = os.path.join(log_dir, "ocr_results.txt")
+            trans_log_path = os.path.join(log_dir, "translation_results.txt")
+            for p in (self._path, ocr_log_path, trans_log_path):
+                rotate_log_if_needed(p)
+                self._sizes[p] = os.path.getsize(p) if os.path.exists(p) else 0
             self._file = open(self._path, "a", encoding="utf-8")
             # 人类可读 OCR 日志
-            ocr_log_path = os.path.join(log_dir, "ocr_results.txt")
             self._ocr_file = open(ocr_log_path, "a", encoding="utf-8")
             # 人类可读翻译日志
-            trans_log_path = os.path.join(log_dir, "translation_results.txt")
             self._trans_file = open(trans_log_path, "a", encoding="utf-8")
+
+    def _append(self, attr: str, path: str, text: str):
+        """写入并 flush；累计大小超过上限时轮转并重新打开"""
+        f = getattr(self, attr)
+        if f is None:
+            return
+        f.write(text)
+        f.flush()
+        self._sizes[path] = self._sizes.get(path, 0) + len(text.encode("utf-8"))
+        if self._sizes[path] > MAX_LOG_SIZE:
+            f.close()
+            rotate_log_if_needed(path)
+            setattr(self, attr, open(path, "a", encoding="utf-8"))
+            self._sizes[path] = 0
 
     def new_cycle(self) -> CycleLog:
         """创建一个新周期的日志对象"""
@@ -107,29 +128,31 @@ class CycleLogger:
         if not self._enabled or self._file is None:
             return
         line = json.dumps(cycle.to_dict(), ensure_ascii=False)
-        self._file.write(line + "\n")
-        self._file.flush()
+        self._append("_file", self._path, line + "\n")
 
     def write_ocr_result(self, cycle_id: int, boxes: list, det_ms: float, rec_ms: float):
         """将 OCR 结果写入人类可读文本日志"""
         if not self._enabled or self._ocr_file is None:
             return
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        self._ocr_file.write(f"{'='*60}\n")
-        self._ocr_file.write(f"Cycle #{cycle_id}  |  {ts}\n")
         ocr_total = det_ms + rec_ms
-        self._ocr_file.write(f"OCR total: {ocr_total:.1f}ms  (det+rec: {det_ms:.1f}ms + {rec_ms:.1f}ms)\n")
-        self._ocr_file.write(f"Boxes found: {len(boxes)}\n")
-        self._ocr_file.write(f"{'-'*60}\n")
+        lines = (
+            f"{'='*60}\n"
+            f"Cycle #{cycle_id}  |  {ts}\n"
+            f"OCR total: {ocr_total:.1f}ms  (det+rec: {det_ms:.1f}ms + {rec_ms:.1f}ms)\n"
+            f"Boxes found: {len(boxes)}\n"
+            f"{'-'*60}\n"
+        )
         for i, tb in enumerate(boxes, 1):
             x, y, w, h = tb.bounding_rect
-            self._ocr_file.write(
+            lines += (
                 f"  [{i}] text=\"{tb.text}\"  "
                 f"bbox=({x},{y},{w},{h})  "
                 f"det={tb.det_score:.3f}  rec={tb.rec_score:.3f}\n"
             )
-        self._ocr_file.write("\n")
-        self._ocr_file.flush()
+        lines += "\n"
+        ocr_log_path = os.path.join(os.path.dirname(self._path), "ocr_results.txt")
+        self._append("_ocr_file", ocr_log_path, lines)
 
     def write_translation_result(self, cycle_id: int, pairs: list[tuple[str, str, str]], total_ms: float):
         """将翻译结果写入人类可读文本日志
@@ -142,16 +165,19 @@ class CycleLogger:
         if not self._enabled or self._trans_file is None:
             return
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        self._trans_file.write(f"{'='*60}\n")
-        self._trans_file.write(f"Cycle #{cycle_id}  |  {ts}\n")
-        self._trans_file.write(f"Translation time: {total_ms:.1f}ms  |  Items: {len(pairs)}\n")
-        self._trans_file.write(f"{'-'*60}\n")
+        lines = (
+            f"{'='*60}\n"
+            f"Cycle #{cycle_id}  |  {ts}\n"
+            f"Translation time: {total_ms:.1f}ms  |  Items: {len(pairs)}\n"
+            f"{'-'*60}\n"
+        )
         for i, (original, translated, status) in enumerate(pairs, 1):
             status_icon = "✓" if status == "ok" else "✗"
-            self._trans_file.write(f"  [{i}] {status_icon} \"{original}\"\n")
-            self._trans_file.write(f"       → \"{translated}\"\n")
-        self._trans_file.write("\n")
-        self._trans_file.flush()
+            lines += f"  [{i}] {status_icon} \"{original}\"\n"
+            lines += f"       → \"{translated}\"\n"
+        lines += "\n"
+        trans_log_path = os.path.join(os.path.dirname(self._path), "translation_results.txt")
+        self._append("_trans_file", trans_log_path, lines)
 
     def close(self):
         if self._file:
