@@ -73,3 +73,13 @@ RELEASE_v2.md
 # Test directory (unit/screenshots/tests)
 test/
 dpi_test_screenshot.png
+
+# ── Tauri / Rust 重构工程产物 ──
+tauri-app/node_modules/
+tauri-app/dist/
+tauri-app/package/
+tauri-app/src-tauri/target/
+tauri-app/src-tauri/gen/
+runtime/
+runtime_ov_dl/
+config.json
