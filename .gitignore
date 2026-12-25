@@ -1,85 +1,33 @@
 # ── 点前缀文件夹 / Dot-prefixed directories ──
 .*/
 
-# ── Python ──
-__pycache__/
-*.py[cod]
-*.egg-info/
+# ── 前端 / Node.js ──
+node_modules/
 dist/
-build/
-*.egg
 
-# ── 虚拟环境 ──
-.venv/
-venv/
+# ── Rust / Tauri ──
+src-tauri/target/
+src-tauri/gen/
 
-# ── IDE / 编辑器 ──
-.idea/
-.vscode/
-*.swp
-*.swo
-*~
-
-# ── 杂项 ──
-.DS_Store
-Thumbs.db
-
-# ── 日志 ──
+# ── 打包与运行产物 ──
+package/
+runtime/
+runtime_ov_dl/
 logs/
-
-# ── OCR 模型文件夹 (体积大，单独下载) ──
-PP-OCRv5_mobile_det_infer/
-PP-OCRv5_mobile_rec_infer/
-PP-OCRv6_small_det_onnx/
-PP-OCRv6_small_rec_onnx/
-PP-LCNet_x1_0_doc_ori/
-PP-LCNet_x1_0_textline_ori/
-UVDoc/
-easyocr_models/
-
-# ── 打包产物 ──
+config.json
+*.exe
 *.zip
 *.7z
-dist_temp/
-# PyInstaller 生成的 spec 含机器绝对路径，每次构建重新生成
-ScreenTranslate.spec
+*.log
 
+# ── OCR 模型目录（体积较大，单独下载放置）──
+PP-OCRv6_*/
 *.onnx
 inference.yml
 
-# ── C++ 构建输出 ──
-Release/
-x64/
-Debug/
-*.exe
-*.ilk
-*.pdb
-*.obj
-*.tlog/
-*.log
-*.lastbuildstate
-unsuccessfulbuild
-
-# ── ncnn 推理引擎文件夹 ──
-ncnn_ocr/output/
-ncnn_ocr/screen_transalate_ocr.exe
-ncnn_ocr/weights/
-
-# ── OCR 输出 ──
-output/
-
-RELEASE_v2.md
-
-# Test directory (unit/screenshots/tests)
-test/
-dpi_test_screenshot.png
-
-# ── Tauri / Rust 重构工程产物 ──
-tauri-app/node_modules/
-tauri-app/dist/
-tauri-app/package/
-tauri-app/src-tauri/target/
-tauri-app/src-tauri/gen/
-runtime/
-runtime_ov_dl/
-config.json
+# ── 系统 / 编辑器杂项 ──
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
